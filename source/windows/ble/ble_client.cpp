@@ -1,0 +1,362 @@
+#include "ble_client.h"
+#include "proximity_policy.h"
+
+#include <winrt/Windows.Devices.Bluetooth.Advertisement.h>
+#include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
+#include <winrt/Windows.Devices.Bluetooth.h>
+#include <winrt/Windows.Devices.Enumeration.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Storage.Streams.h>
+
+#include <algorithm>
+#include <mutex>
+
+namespace nearkey {
+namespace {
+using namespace std::chrono_literals;
+using namespace winrt::Windows::Devices::Bluetooth;
+using namespace winrt::Windows::Devices::Bluetooth::Advertisement;
+using namespace winrt::Windows::Devices::Bluetooth::GenericAttributeProfile;
+using namespace winrt::Windows::Storage::Streams;
+using winrt::Windows::Foundation::AsyncStatus;
+using winrt::Windows::Foundation::TimeSpan;
+using Clock = ProximityPolicy::Clock;
+
+constexpr winrt::guid kService{0x96e66a00, 0x3e54, 0x46cb,
+    {0xb5, 0xf4, 0xa7, 0xc4, 0x1d, 0x78, 0xae, 0x21}};
+constexpr winrt::guid kChallenge{0x96e66a01, 0x3e54, 0x46cb,
+    {0xb5, 0xf4, 0xa7, 0xc4, 0x1d, 0x78, 0xae, 0x21}};
+constexpr winrt::guid kSignature{0x96e66a02, 0x3e54, 0x46cb,
+    {0xb5, 0xf4, 0xa7, 0xc4, 0x1d, 0x78, 0xae, 0x21}};
+
+struct Address {
+    std::uint64_t value;
+    BluetoothAddressType type;
+
+    bool operator==(const Address&) const = default;
+};
+
+struct Candidate {
+    Address address;
+    ProximityPolicy proximity;
+    Clock::time_point seen;
+    std::optional<Clock::time_point> last_attempt;
+    int dbm;
+};
+
+struct ScanState {
+    explicit ScanState(int threshold) : near_dbm(threshold) {}
+
+    Candidate* Find(Address address) {
+        for (auto& slot : candidates) {
+            if (slot && slot->address == address) return &*slot;
+        }
+        return nullptr;
+    }
+
+    Candidate* Authenticated() {
+        return authenticated ? Find(*authenticated) : nullptr;
+    }
+
+    Candidate* NextCandidate(Clock::time_point now) {
+        Candidate* best = nullptr;
+        for (auto& slot : candidates) {
+            if (!slot || !slot->proximity.Near(now) ||
+                (slot->last_attempt && now - *slot->last_attempt < 800ms)) {
+                continue;
+            }
+            if (slot->address == authenticated) return &*slot;
+            if (!best || slot->dbm > best->dbm) best = &*slot;
+        }
+        return best;
+    }
+
+    void Observe(Address address, int dbm, Clock::time_point seen) {
+        std::lock_guard lock(mutex);
+        if (seen < ignore_before) return;
+
+        if (auto* candidate = Find(address)) {
+            if (seen <= candidate->seen) return;
+            candidate->seen = seen;
+            candidate->dbm = dbm;
+            candidate->proximity.Observe(dbm, seen);
+            return;
+        }
+
+        // Keep memory bounded and reserve the authenticated address for
+        // walk-away tracking even when other devices become visible.
+        std::optional<Candidate>* free_slot = nullptr;
+        for (auto& slot : candidates) {
+            if (!slot) {
+                free_slot = &slot;
+                break;
+            }
+            if (slot->address != authenticated &&
+                (!free_slot || slot->seen < (*free_slot)->seen)) {
+                free_slot = &slot;
+            }
+        }
+        if (!free_slot) return;
+        auto& candidate = free_slot->emplace(Candidate{
+            address, ProximityPolicy(near_dbm), seen, std::nullopt, dbm});
+        candidate.proximity.Observe(dbm, seen);
+    }
+
+    void Reset() {
+        std::lock_guard lock(mutex);
+        candidates = {};
+        authenticated.reset();
+        ignore_before = Clock::now();
+    }
+
+    const int near_dbm;
+    std::mutex mutex;
+    std::array<std::optional<Candidate>, 8> candidates;
+    std::optional<Address> authenticated;
+    Clock::time_point ignore_before = Clock::now();
+};
+
+void ReceiveAdvertisement(const std::weak_ptr<ScanState>& destination,
+                          const BluetoothLEAdvertisementReceivedEventArgs& event) noexcept {
+    try {
+        const auto scan = destination.lock();
+        if (!scan || !event.IsConnectable() || event.IsAnonymous()) return;
+
+        // Use the reading's timestamp so an advertisement queued across
+        // Modern Standby cannot count as a new radio observation on resume.
+        const auto age = winrt::clock::now() - event.Timestamp();
+        if (age < 0ms || age > 500ms) return;
+
+        const int dbm = event.RawSignalStrengthInDBm();
+        if (dbm < -126 || dbm >= 0) return;
+
+        for (const auto& uuid : event.Advertisement().ServiceUuids()) {
+            if (uuid != kService) continue;
+            const auto observed = Clock::now() - std::chrono::duration_cast<Clock::duration>(age);
+            scan->Observe({event.BluetoothAddress(), event.BluetoothAddressType()}, dbm, observed);
+            break;
+        }
+    } catch (...) {
+        // An invalid or revoked event never contributes to proximity.
+    }
+}
+
+template <typename T>
+std::optional<T> WaitUntil(const winrt::Windows::Foundation::IAsyncOperation<T>& operation,
+                           Clock::time_point deadline) {
+    const auto remaining = std::chrono::duration_cast<TimeSpan>(deadline - Clock::now());
+    if (remaining <= 0ms || operation.wait_for(remaining) == AsyncStatus::Started) {
+        // Windows can still take longer to release or disconnect the radio.
+        // No result from this operation is used after the deadline.
+        operation.Cancel();
+        return std::nullopt;
+    }
+    if (Clock::now() >= deadline) return std::nullopt;
+    return operation.GetResults();
+}
+
+GattDeviceService FindService(const BluetoothLEDevice& device, Clock::time_point deadline) {
+    const auto cached = WaitUntil(
+        device.GetGattServicesForUuidAsync(kService, BluetoothCacheMode::Cached), deadline);
+    if (cached && cached->Status() == GattCommunicationStatus::Success &&
+        cached->Services().Size() == 1) {
+        return cached->Services().GetAt(0);
+    }
+    if (Clock::now() >= deadline) return nullptr;
+
+    const auto discovered = WaitUntil(
+        device.GetGattServicesForUuidAsync(kService, BluetoothCacheMode::Uncached), deadline);
+    if (!discovered || discovered->Status() != GattCommunicationStatus::Success ||
+        discovered->Services().Size() != 1) {
+        return nullptr;
+    }
+    return discovered->Services().GetAt(0);
+}
+
+std::optional<std::array<std::uint8_t, 64>> GattExchange(
+    Address address, const std::array<std::uint8_t, 32>& nonce, Clock::time_point deadline) {
+    const auto device = WaitUntil(
+        BluetoothLEDevice::FromBluetoothAddressAsync(address.value, address.type), deadline);
+    if (!device || !*device || !device->DeviceInformation().Pairing().IsPaired()) {
+        return std::nullopt;
+    }
+
+    const auto service = FindService(*device, deadline);
+    if (!service) return std::nullopt;
+    const auto list = WaitUntil(service.GetCharacteristicsAsync(BluetoothCacheMode::Cached),
+                                deadline);
+    if (!list || list->Status() != GattCommunicationStatus::Success) return std::nullopt;
+
+    GattCharacteristic challenge{nullptr};
+    GattCharacteristic response{nullptr};
+    for (const auto& attribute : list->Characteristics()) {
+        if (attribute.Uuid() == kChallenge) {
+            if (challenge) return std::nullopt;
+            challenge = attribute;
+        } else if (attribute.Uuid() == kSignature) {
+            if (response) return std::nullopt;
+            response = attribute;
+        }
+    }
+    if (!challenge || !response) return std::nullopt;
+    challenge.ProtectionLevel(GattProtectionLevel::EncryptionRequired);
+    response.ProtectionLevel(GattProtectionLevel::EncryptionRequired);
+
+    // Each 17-byte write fits a default 23-byte ATT MTU. Windows requests a
+    // long attribute read for the 64-byte result when the negotiated MTU is small.
+    for (std::uint8_t index = 0; index < 2; ++index) {
+        if (Clock::now() >= deadline) return std::nullopt;
+        std::array<std::uint8_t, 17> frame{};
+        frame[0] = index;
+        std::copy_n(nonce.begin() + index * 16, 16, frame.begin() + 1);
+        DataWriter writer;
+        writer.WriteBytes(frame);
+        const auto result = WaitUntil(challenge.WriteValueAsync(
+            writer.DetachBuffer(), GattWriteOption::WriteWithResponse), deadline);
+        if (!result || *result != GattCommunicationStatus::Success) return std::nullopt;
+    }
+
+    if (Clock::now() >= deadline) return std::nullopt;
+    const auto result = WaitUntil(response.ReadValueAsync(BluetoothCacheMode::Uncached), deadline);
+    if (!result || result->Status() != GattCommunicationStatus::Success) return std::nullopt;
+    std::array<std::uint8_t, 64> signature{};
+    const auto buffer = result->Value();
+    if (!buffer || buffer.Length() != signature.size()) return std::nullopt;
+    DataReader::FromBuffer(buffer).ReadBytes(signature);
+    return signature;
+}
+}  // namespace
+
+struct BleClient::Impl {
+    explicit Impl(int threshold) : near_dbm(threshold) {}
+
+    const int near_dbm;
+    std::shared_ptr<ScanState> scan;
+    BluetoothLEAdvertisementWatcher watcher{nullptr};
+    BluetoothLEAdvertisementWatcher::Received_revoker received;
+    std::optional<Address> last_response;
+};
+
+BleClient::BleClient(int near_dbm) : impl_(std::make_unique<Impl>(near_dbm)) {}
+
+BleClient::~BleClient() { Stop(); }
+
+bool BleClient::Start() noexcept {
+    if (IsHealthy()) return true;
+    Stop();
+    try {
+        impl_->scan = std::make_shared<ScanState>(impl_->near_dbm);
+        impl_->watcher = BluetoothLEAdvertisementWatcher();
+        impl_->watcher.ScanningMode(BluetoothLEScanningMode::Passive);
+        impl_->watcher.AdvertisementFilter().Advertisement().ServiceUuids().Append(kService);
+        impl_->received = impl_->watcher.Received(winrt::auto_revoke,
+            [destination = std::weak_ptr<ScanState>(impl_->scan)](const auto&, const auto& event) {
+                ReceiveAdvertisement(destination, event);
+            });
+        impl_->watcher.Start();
+        return IsHealthy();
+    } catch (...) {
+        Stop();
+        return false;
+    }
+}
+
+void BleClient::Stop() noexcept {
+    impl_->last_response.reset();
+    impl_->scan.reset();
+    impl_->received.revoke();
+    if (impl_->watcher) {
+        try {
+            impl_->watcher.Stop();
+        } catch (...) {
+            // A removed adapter may already have stopped the watcher.
+        }
+        impl_->watcher = nullptr;
+    }
+}
+
+void BleClient::Reset() noexcept {
+    impl_->last_response.reset();
+    if (impl_->scan) impl_->scan->Reset();
+}
+
+bool BleClient::IsHealthy() const noexcept {
+    try {
+        return impl_->watcher && impl_->watcher.Status() ==
+            BluetoothLEAdvertisementWatcherStatus::Started;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool BleClient::Near() const noexcept {
+    if (!IsHealthy()) return false;
+    std::lock_guard lock(impl_->scan->mutex);
+    const auto now = Clock::now();
+    return std::any_of(impl_->scan->candidates.begin(), impl_->scan->candidates.end(),
+        [now](const auto& slot) { return slot && slot->proximity.Near(now); });
+}
+
+bool BleClient::AuthenticatedNear() const noexcept {
+    if (!IsHealthy()) return false;
+    std::lock_guard lock(impl_->scan->mutex);
+    const auto* candidate = impl_->scan->Authenticated();
+    return candidate && candidate->proximity.Near(Clock::now());
+}
+
+bool BleClient::Away() const noexcept {
+    if (!IsHealthy()) return false;
+    std::lock_guard lock(impl_->scan->mutex);
+    const auto* candidate = impl_->scan->Authenticated();
+    return candidate && candidate->proximity.Away(Clock::now());
+}
+
+bool BleClient::ObservedDeparture(Clock::time_point since) const noexcept {
+    if (!IsHealthy()) return false;
+    std::lock_guard lock(impl_->scan->mutex);
+    const auto* candidate = impl_->scan->Authenticated();
+    return candidate && candidate->proximity.ObservedDeparture(since);
+}
+
+std::optional<std::array<std::uint8_t, 64>> BleClient::Exchange(
+    const std::array<std::uint8_t, 32>& nonce, std::chrono::milliseconds timeout) noexcept {
+    impl_->last_response.reset();
+    if (!IsHealthy() || timeout <= 0ms) return std::nullopt;
+    try {
+        const auto now = Clock::now();
+        Address address{};
+        {
+            std::lock_guard lock(impl_->scan->mutex);
+            auto* candidate = impl_->scan->NextCandidate(now);
+            if (!candidate) return std::nullopt;
+            address = candidate->address;
+            candidate->last_attempt = now;
+        }
+
+        const auto signature = GattExchange(address, nonce, now + timeout);
+        if (!signature || !IsHealthy()) return std::nullopt;
+        std::lock_guard lock(impl_->scan->mutex);
+        const auto* candidate = impl_->scan->Find(address);
+        if (!candidate || !candidate->proximity.Near(Clock::now())) return std::nullopt;
+        impl_->last_response = address;
+        return signature;
+    } catch (...) {
+        // Missing radio access, expired requests and malformed attribute values
+        // leave Windows locked. The next attempt always gets a fresh challenge.
+        return std::nullopt;
+    }
+}
+
+bool BleClient::MarkAuthenticated() noexcept {
+    const auto address = impl_->last_response;
+    impl_->last_response.reset();
+    if (!address || !IsHealthy()) return false;
+    std::lock_guard lock(impl_->scan->mutex);
+    const auto* candidate = impl_->scan->Find(*address);
+    if (!candidate || !candidate->proximity.Near(Clock::now())) return false;
+    impl_->scan->authenticated = address;
+    return true;
+}
+
+}  // namespace nearkey

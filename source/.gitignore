@@ -1,0 +1,12 @@
+/build/
+/stage/
+/dist/
+/android/build/
+/android/out/
+/android/.gradle/
+*.apk
+*.jks
+*.keystore
+*.pdb
+*.ilk
+/.build-tools/

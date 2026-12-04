@@ -1,0 +1,29 @@
+# Build outputs
+/build/
+/stage/
+/dist/
+/.build-tools/
+source/build/
+source/stage/
+source/dist/
+
+# Android build outputs
+source/android/build/
+source/android/out/
+source/android/.gradle/
+source/android/app/build/
+
+# Signing material and symbols
+*.jks
+*.keystore
+*.pdb
+*.ilk
+*.pfx
+*.p12
+
+# Editor and OS files
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -1,0 +1,4 @@
+LIBRARY "NearKeyProvider"
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

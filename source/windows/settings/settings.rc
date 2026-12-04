@@ -1,0 +1,35 @@
+#include <windows.h>
+#include "resource.h"
+
+1 RT_MANIFEST "settings.manifest"
+
+IDD_SETTINGS DIALOGEX 0, 0, 328, 295
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "NearKey settings"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    LTEXT "NearKey", IDC_TITLE, 16, 12, 292, 24
+    LTEXT "Checking local session...", IDC_ACCOUNT, 16, 38, 296, 12, SS_NOPREFIX | SS_ENDELLIPSIS
+    CONTROL "", -1, "Static", SS_ETCHEDHORZ, 16, 57, 296, 1
+
+    LTEXT "Connect a phone", IDC_PAIRING_TITLE, 16, 66, 296, 14
+    LTEXT "Pair in Bluetooth settings, then paste the public key from the phone.", IDC_PAIRING_HELP, 16, 84, 296, 14
+    LTEXT "Phone &key", -1, 16, 104, 86, 11
+    EDITTEXT IDC_PHONE_KEY, 112, 102, 200, 15, ES_AUTOHSCROLL
+    LTEXT "Windows &password", -1, 16, 123, 90, 11
+    EDITTEXT IDC_PASSWORD, 112, 121, 200, 15, ES_PASSWORD | ES_AUTOHSCROLL
+
+    LTEXT "Proximity", IDC_PROXIMITY_TITLE, 16, 148, 296, 14
+    LTEXT "&Signal threshold (dBm)", -1, 16, 169, 104, 11
+    EDITTEXT IDC_RSSI, 126, 167, 41, 15, ES_AUTOHSCROLL | ES_RIGHT
+    LTEXT "Closer to zero is stricter.", IDC_RANGE_HELP, 178, 169, 134, 11
+    CONTROL "&Lock when the phone leaves range", IDC_AUTO_LOCK, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 188, 296, 12
+
+    LTEXT "Your password stays encrypted on this PC. Bluetooth range is approximate. Relays can forward the exchange.", IDC_SECURITY_NOTE, 16, 207, 296, 20
+    CONTROL "I &agree to enable experimental nearby unlocking.", IDC_CONSENT, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 230, 296, 12
+    LTEXT "", IDC_STATUS, 16, 246, 296, 19, SS_NOPREFIX
+
+    PUSHBUTTON "&Disable NearKey", IDC_DISABLE, 143, 271, 81, 17
+    DEFPUSHBUTTON "&Save and enable", IDC_ENROLL, 230, 271, 82, 17
+END

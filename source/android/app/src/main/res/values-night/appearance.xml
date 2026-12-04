@@ -1,0 +1,20 @@
+<resources>
+    <color name="page">#11151E</color>
+    <color name="surface">#1A2030</color>
+    <color name="text">#EAF0FF</color>
+    <color name="secondary_text">#B0BCD1</color>
+    <color name="border">#3B4559</color>
+    <color name="status_surface">#242D4C</color>
+    <color name="primary">#A9B3FF</color>
+    <color name="on_primary">#172253</color>
+    <color name="active">#69D5A3</color>
+    <color name="disabled_surface">#242C3C</color>
+    <color name="disabled_text">#A0ACC4</color>
+
+    <style name="Theme.NearKey" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">@color/primary</item>
+        <item name="android:windowBackground">@color/page</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>
