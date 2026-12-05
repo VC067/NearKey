@@ -14,8 +14,8 @@ NearKey lets an enrolled Android phone approve sign-in to an already signed-in b
 
 | Platform | v0.1.2 installer |
 | --- | --- |
-| Windows 11 x64 | [NearKey-Setup-x64-0.1.2.exe](installers/NearKey-Setup-x64-0.1.2.exe) |
-| Android 15+ | [NearKey-android-0.1.2.apk](installers/NearKey-android-0.1.2.apk) |
+| Windows 11 x64 | [NearKey-Setup-x64-0.1.2.exe](https://github.com/VC067/NearKey/releases/download/v0.1.2/NearKey-Setup-x64-0.1.2.exe) |
+| Android 15+ | [NearKey-android-0.1.2.apk](https://github.com/VC067/NearKey/releases/download/v0.1.2/NearKey-android-0.1.2.apk) |
 
 If you installed v0.1.1, uninstall both older apps before installing v0.1.2. The Android test signing certificate changed, so enroll the new phone key.
 
