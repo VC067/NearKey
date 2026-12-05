@@ -1,0 +1,43 @@
+name: Publish NearKey v0.1.2
+on:
+  push:
+    branches: ['release/v0.1.2']
+permissions:
+  contents: write
+concurrency: publish-nearkey-v0.1.2
+jobs:
+  release:
+    if: github.repository == 'VC067/NearKey'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download and verify the published build
+        shell: bash
+        run: |
+          source_url='https://raw.githubusercontent.com/VC067/NearKey/579f9b4e811de9c796032bb27dc4d7acc6b2f505'
+          mkdir installers
+          for asset in NearKey-Setup-x64-0.1.2.exe NearKey-android-0.1.2.apk; do
+            curl --fail --silent --show-error --retry 3 "$source_url/installers/$asset" --output "installers/$asset"
+          done
+          sha256sum -c <<'CHECKSUMS'
+          59919730fd0b32f2e1fead2442332a08380fce040a6f11a7c6b814fe6c436ac6  installers/NearKey-Setup-x64-0.1.2.exe
+          f11d95922442e3042923e3b347bfdb34115d1557b65ceeea20f94fe7da3f3f10  installers/NearKey-android-0.1.2.apk
+          CHECKSUMS
+      - name: Publish the GitHub prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > release-notes.md <<'NOTES'
+          NearKey v0.1.2 adds a live connection test and biometric approval from Android.
+
+          Download the EXE for Windows 11 x64 or the APK for Android 15 and newer.
+          The Windows installer is unsigned. The Android prototype signature changed since v0.1.1.
+
+          Follow the [setup and wake test guide](https://github.com/VC067/NearKey/blob/579f9b4e811de9c796032bb27dc4d7acc6b2f505/source/docs/setup.md).
+          Physical Bluetooth pairing and wake-to-unlock still need hardware testing.
+          NOTES
+          gh release create v0.1.2 \
+            installers/NearKey-Setup-x64-0.1.2.exe installers/NearKey-android-0.1.2.apk \
+            --target 579f9b4e811de9c796032bb27dc4d7acc6b2f505 --title 'NearKey v0.1.2' --prerelease --notes-file release-notes.md
