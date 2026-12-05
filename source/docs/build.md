@@ -11,7 +11,7 @@ ctest --test-dir build/windows -C Release --output-on-failure
 $payload = Join-Path $PWD 'stage'
 cmake --install build/windows --config Release --prefix "$payload"
 New-Item -ItemType Directory -Force dist | Out-Null
-$output = Join-Path $PWD 'dist\NearKey-Setup-x64-0.1.1.exe'
+$output = Join-Path $PWD 'dist\NearKey-Setup-x64-0.1.2.exe'
 makensis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$output" installer/NearKey.nsi
 ```
 
@@ -40,4 +40,4 @@ cmake --build build/portable
 ctest --test-dir build/portable --output-on-failure
 ```
 
-These checks run the simulated RSSI and lock-policy suites. The Windows CMake build additionally compiles a CNG verifier test. See [verification](verification.md) for the difference between these checks and hardware validation.
+These checks run the simulated RSSI and unlock-grant suites. The Windows CMake build additionally compiles a CNG verifier test. See [verification](verification.md) for the difference between these checks and hardware validation.

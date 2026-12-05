@@ -47,6 +47,16 @@ int main() {
     ProximityPolicy nearby;
     ObserveApproach(nearby, -45);
     Check(nearby.Near(start + 220ms), "Stable near samples should establish proximity");
+    Check(!nearby.NearSince(start + 220ms, start + 110ms),
+          "Pre-approval samples cannot satisfy the post-proof check");
+    ProximityPolicy fresh_after_proof = nearby;
+    fresh_after_proof.Observe(-45, start + 360ms);
+    fresh_after_proof.Observe(-45, start + 480ms);
+    Check(!fresh_after_proof.NearSince(start + 480ms, start + 230ms),
+          "The post-proof check requires three fresh samples");
+    fresh_after_proof.Observe(-45, start + 600ms);
+    Check(fresh_after_proof.NearSince(start + 600ms, start + 230ms),
+          "A fresh qualifying signal window allows a verified proof to proceed");
     Check(!nearby.Away(start + 220ms), "Near and away must not overlap");
     nearby.Observe(-59, start + 420ms);
     Check(!nearby.Away(start + 420ms), "A marginal sample must not establish departure");

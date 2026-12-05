@@ -1,49 +1,42 @@
-NearKey 0.1.1 — test on your Windows PC and Android phone
+NearKey v0.1.2 — connect once, then approve on your phone
 
-REQUIREMENTS
-An awake Windows 11 x64 PC with Bluetooth LE and a password-backed
-local Windows account. An Android 15+ phone with a secure lock screen
-and Bluetooth LE advertising. Confirm your normal Windows PIN or
-password works before enrolling.
+You need Windows 11 x64 with Bluetooth LE and a local account with a
+password, plus Android 15+ with an enrolled strong biometric.
 
-UPDATING FROM 0.1.0
-If you installed the earlier build, uninstall both apps first. The Android
-test signing certificate has changed. After installing the new APK,
-copy the new phone key to Windows and enroll again.
+INSTALL AND CONNECT
+1. If you installed an earlier NearKey build, uninstall both NearKey
+   apps first. The Android test certificate and phone key changed.
+2. Install both packages from the installers folder. Pair your phone
+   and PC in Windows and Android Bluetooth settings.
+3. On the phone, open NearKey, tap Choose computer, and select the PC.
+   Allow Nearby devices and copy the phone public key.
+4. On the already signed-in PC, open NearKey Settings. Paste the phone
+   key, enter the local account password, check the experimental
+   unlock box, and select Connect phone.
+5. Keep Windows settings open. On the phone, tap Unlock PC and approve
+   with your fingerprint or other supported strong biometric. Wait
+   for Connected on the PC. If needed, use Test connection to retry.
 
-INSTALL AND PAIR
-1. Extract this ZIP on the PC. Install NearKey-Setup-x64-0.1.1.exe from
-   installers. It is an unsigned prototype and requires administrator
-   approval.
-2. Transfer NearKey-android-0.1.1.apk from installers to your phone, or
-   download this same bundle on your phone. Open the APK to install it.
-   It uses a prototype signing certificate.
-3. Pair the PC and phone in their Bluetooth settings. Confirm the
-   pairing codes match. Open NearKey on the phone, allow Nearby
-   devices, choose the paired computer, and tap Start NearKey.
-4. Open NearKey Settings from the PC's Start menu. Paste the phone's
-   public key into Phone key. Enter the Windows local-account password,
-   check the experimental unlock box, and select Save and enable.
+FIRST LOCK AND WAKE TEST
+Press Win + L, then Space to show the Windows sign-in screen. On the
+phone, tap Unlock PC and approve. If Windows shows a NearKey sign-in
+button, click it while the phone app is still open. Then put the PC
+to sleep, wake it normally, bring up sign-in, and repeat the same
+phone action. The phone's ordinary lock screen is separate.
 
-FIRST TEST
-With Windows signed in, keep the unlocked phone beside the PC for
-several seconds. Enable Lock when the phone leaves range, walk away,
-and wait for Windows to lock. Return with the phone locked. Windows
-should stay locked. Open the Windows sign-in screen and unlock the
-phone while next to the PC. Windows may require a sign-in click.
-Separately, press Win + L with the phone already unlocked beside the
-PC. Windows should stay locked until an observed departure and return.
+TROUBLESHOOTING
+If Connect never shows Connected, use Test connection and note the
+messages on both devices. If Windows says no nearby phone answered,
+stay beside the PC and check both pairings and Bluetooth settings.
+For first testing, try -70 dBm if the default is too strict.
+If connection works but unlock fails, test Win + L before retesting
+sleep. Note if the phone showed Approval sent and if NearKey
+appeared in Windows Sign-in options.
 
-FALLBACK AND REMOVAL
-Use Sign-in options on Windows for your normal PIN or password. To
-remove enrollment, open NearKey Settings and select Disable NearKey.
-Stop the phone app and uninstall NearKey through Windows Settings.
+Your Windows PIN or password remains available. NearKey approves an
+existing local Windows session. Windows installation, phone
+biometrics, and sleep-to-unlock require a real-device test.
 
-MORE DETAILS
-source/docs/setup.md         Full setup and troubleshooting
-source/docs/build.md         Windows and Android build instructions
-source/docs/verification.md  What passed and what to test on hardware
-source/docs/security.md      Password handling, Bluetooth and relay limits
-
-The installer and APK were built and the simulated policy tests passed.
-Real-device pairing, unlock, and runtime performance are unverified.
+source/docs/setup.md         More detail and troubleshooting
+source/docs/verification.md  Automated and real-device tests
+source/docs/build.md         Build instructions

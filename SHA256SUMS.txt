@@ -1,2 +1,2 @@
-6f81c36c0bd07f9b1a7606f67d452577454dae4b60bef460db0bd59abc63695d  installers/NearKey-Setup-x64-0.1.1.exe
-90e92c587f237c03f9f1fa1352a3a907897d8f3e57941903577374fbc782a8b6  installers/NearKey-android-0.1.1.apk
+59919730fd0b32f2e1fead2442332a08380fce040a6f11a7c6b814fe6c436ac6  installers/NearKey-Setup-x64-0.1.2.exe
+f11d95922442e3042923e3b347bfdb34115d1557b65ceeea20f94fe7da3f3f10  installers/NearKey-android-0.1.2.apk

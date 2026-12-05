@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(NearKey VERSION 0.1.1 LANGUAGES CXX)
+project(NearKey VERSION 0.1.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,11 +9,11 @@ include(CTest)
 
 if(BUILD_TESTING)
     add_executable(nearkey_proximity_test tests/proximity_test.cpp)
-    add_executable(nearkey_lock_policy_test tests/lock_policy_test.cpp)
+    add_executable(nearkey_unlock_grant_test tests/unlock_grant_test.cpp)
     target_include_directories(nearkey_proximity_test PRIVATE ${PROJECT_SOURCE_DIR})
-    target_include_directories(nearkey_lock_policy_test PRIVATE ${PROJECT_SOURCE_DIR})
+    target_include_directories(nearkey_unlock_grant_test PRIVATE ${PROJECT_SOURCE_DIR})
     add_test(NAME proximity_policy COMMAND nearkey_proximity_test)
-    add_test(NAME lock_policy COMMAND nearkey_lock_policy_test)
+    add_test(NAME unlock_grant COMMAND nearkey_unlock_grant_test)
 endif()
 
 if(NOT WIN32)

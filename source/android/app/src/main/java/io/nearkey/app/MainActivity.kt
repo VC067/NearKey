@@ -17,8 +17,12 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.provider.Settings
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.text.Layout
 import android.view.Gravity
 import android.view.View
@@ -41,9 +45,14 @@ class MainActivity : Activity() {
     private lateinit var copyKey: Button
     private lateinit var exportKey: Button
     private lateinit var choosePeer: Button
-    private lateinit var switchService: Button
+    private lateinit var unlockPc: Button
+    private lateinit var stopBluetooth: Button
     private var displayedKey: String? = null
     private var keyLoading = false
+    private var foreground = false
+    private var biometricStatus = BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE
+    private var promptAttempt: UnlockApproval.Attempt? = null
+    private var promptCancellation: CancellationSignal? = null
 
     private val statusChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = refreshStatus()
@@ -103,8 +112,13 @@ class MainActivity : Activity() {
         status = statusPanel.addText(ServiceStatus.message, 14, top = 5, muted = true).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        switchService = actionButton("Start NearKey", primary = true) { toggleService() }
-        statusPanel.addView(switchService, rowParameters(14))
+        unlockPc = actionButton("Unlock PC", primary = true) { requestUnlock() }
+        statusPanel.addView(unlockPc, rowParameters(14))
+        stopBluetooth = actionButton("Stop Bluetooth") {
+            UnlockApproval.cancel(this)
+            stopService(Intent(this, NearbyService::class.java))
+        }
+        statusPanel.addView(stopBluetooth, rowParameters(8))
 
         body.addText("Windows computer", 19, top = 27, heading = true)
         windowsPeer = body.addText("No computer selected.", 15, top = 5, muted = true)
@@ -149,8 +163,20 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        foreground = true
+        UnlockApproval.setActivityForeground(this, true)
+        biometricStatus = getSystemService(BiometricManager::class.java)
+            ?.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            ?: BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE
         refreshStatus()
         refreshKey()
+    }
+
+    override fun onPause() {
+        foreground = false
+        UnlockApproval.setActivityForeground(this, false)
+        cancelPrompt()
+        super.onPause()
     }
 
     override fun onStop() {
@@ -160,16 +186,10 @@ class MainActivity : Activity() {
 
     private fun refreshStatus() {
         val running = ServiceStatus.active
-        val message = ServiceStatus.message
-        statusTitle.text = if (running) "Running" else "Stopped"
-        statusDot.setColor(getColor(if (running) R.color.active else R.color.secondary_text))
-        status.text = if (message == "NearKey is stopped.") {
-            "Start to let this phone unlock your paired computer."
-        } else {
-            message
-        }
+        val attempt = UnlockApproval.current()
+        val nonce = attempt?.nonce
+        val selected = pairingPreferences().getString(PAIRED_ADDRESS, null)
         windowsPeer.text = if (hasBluetoothPermissions()) {
-            val selected = pairingPreferences().getString(PAIRED_ADDRESS, null)
             val peer = runCatching {
                 getSystemService(BluetoothManager::class.java)?.adapter?.bondedDevices
                     ?.firstOrNull { it.address == selected }
@@ -179,17 +199,53 @@ class MainActivity : Activity() {
         } else {
             "Grant Nearby devices permission to choose your computer."
         }
-        switchService.text = if (running) "Stop NearKey" else "Start NearKey"
-        switchService.isEnabled = running || displayedKey != null
-        choosePeer.isEnabled = !running
+
+        statusTitle.text = when {
+            attempt?.proof != null -> "Sending approval"
+            nonce != null -> "Approve on this phone"
+            attempt != null -> "Waiting for Windows"
+            selected == null -> "Connect your PC"
+            else -> "Windows unlock"
+        }
+        statusDot.setColor(getColor(if (attempt != null) R.color.active else R.color.secondary_text))
+        status.text = UnlockApproval.feedback ?: when {
+            attempt?.proof != null -> "Keep this screen open while the PC receives your approval."
+            nonce != null -> "Use Android biometrics to approve this request."
+            attempt != null -> "Keep this screen open with Windows awake and locked, or running a connection test."
+            ServiceStatus.message != "NearKey is stopped." && ServiceStatus.message != "Bluetooth is ready." ->
+                ServiceStatus.message
+            selected == null -> "Pair in Bluetooth settings, then choose your Windows computer."
+            else -> "Tap to approve one unlock for your paired computer."
+        }
+        unlockPc.text = when {
+            attempt != null -> "Cancel"
+            biometricStatus == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> "Set up biometrics"
+            else -> "Unlock PC"
+        }
+        unlockPc.isEnabled = attempt != null || displayedKey != null ||
+            biometricStatus == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
+        stopBluetooth.visibility = if (running && attempt == null) View.VISIBLE else View.GONE
+        choosePeer.isEnabled = attempt == null
         copyKey.isEnabled = displayedKey != null
         exportKey.isEnabled = displayedKey != null
+        if (promptAttempt != null && promptAttempt !== attempt) cancelPrompt()
+        if (foreground && attempt != null && nonce != null && promptAttempt !== attempt) {
+            confirmWithBiometrics(attempt, nonce)
+        }
     }
 
     private fun refreshKey() {
         if (keyLoading || displayedKey != null) return
         if (!phoneCanSign(this)) {
             publicKey.text = "Set a secure screen lock and unlock your phone."
+            return
+        }
+        if (biometricStatus != BiometricManager.BIOMETRIC_SUCCESS) {
+            publicKey.text = if (biometricStatus == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED) {
+                "Set up a fingerprint or another strong biometric to generate a phone key."
+            } else {
+                "Android reports that strong biometrics are unavailable."
+            }
             return
         }
         keyLoading = true
@@ -237,26 +293,107 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Choose your Windows computer")
             .setSingleChoiceItems(labels, initial) { dialog, index ->
+                if (selected != peers[index].second && ServiceStatus.active) {
+                    stopService(Intent(this, NearbyService::class.java))
+                }
                 pairingPreferences().edit().putString(PAIRED_ADDRESS, peers[index].second).apply()
                 dialog.dismiss()
                 refreshStatus()
+                requestNotificationsOnce()
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun toggleService() {
-        val service = Intent(this, NearbyService::class.java)
-        if (ServiceStatus.active) {
-            stopService(service)
+    private fun requestUnlock() {
+        if (UnlockApproval.current() != null) {
+            UnlockApproval.cancel(this, "Approval canceled.")
+            cancelPrompt()
+            return
+        }
+        if (biometricStatus == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_BIOMETRIC_ENROLL).putExtra(
+                    Settings.EXTRA_BIOMETRIC_AUTHENTICATORS_ALLOWED, BiometricManager.Authenticators.BIOMETRIC_STRONG
+                ))
+            }.onFailure {
+                Toast.makeText(this, "Set up biometrics in Android Settings.", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        if (biometricStatus != BiometricManager.BIOMETRIC_SUCCESS) {
+            Toast.makeText(this, "Android strong biometrics are unavailable.", Toast.LENGTH_LONG).show()
             return
         }
         if (!hasBluetoothPermissions() || pairingPreferences().getString(PAIRED_ADDRESS, null) == null) {
             requestOrChoosePeer()
             return
         }
-        if (displayedKey == null) return
-        startForegroundService(service)
+        if (!foreground || displayedKey == null || !phoneCanSign(this)) return
+        val attempt = UnlockApproval.arm(this)
+        if (!ServiceStatus.active) {
+            runCatching { startForegroundService(Intent(this, NearbyService::class.java)) }
+                .onFailure { UnlockApproval.finish(this, attempt, "Bluetooth could not start. Try again.") }
+        }
+        refreshStatus()
+    }
+
+    private fun confirmWithBiometrics(attempt: UnlockApproval.Attempt, nonce: ByteArray) {
+        val signingOperation = try {
+            ProofKey.prepareSignature(this)
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            UnlockApproval.finish(this, attempt, "Biometrics changed. Reset NearKey and enroll the new phone key in Windows.")
+            return
+        } catch (_: Exception) {
+            UnlockApproval.finish(this, attempt, "Android could not open the biometric key.")
+            return
+        }
+        if (signingOperation == null) {
+            UnlockApproval.finish(this, attempt, "Unlock the phone and try again.")
+            return
+        }
+        promptAttempt = attempt
+        val cancellation = CancellationSignal()
+        promptCancellation = cancellation
+        val prompt = BiometricPrompt.Builder(this)
+            .setTitle("Unlock PC")
+            .setSubtitle("Approve one unlock for your paired computer")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setConfirmationRequired(true)
+            .setNegativeButton("Cancel", mainExecutor) { _, _ ->
+                UnlockApproval.finish(this, attempt, "Approval canceled.")
+            }
+            .build()
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                if (promptAttempt === attempt) promptCancellation = null
+                if (!foreground || UnlockApproval.current() !== attempt) return
+                if (result.cryptoObject?.signature !== signingOperation) {
+                    UnlockApproval.finish(this@MainActivity, attempt, "Android could not verify the biometric approval.")
+                    return
+                }
+                val proof = runCatching { ProofKey.finishSignature(this@MainActivity, signingOperation, nonce) }.getOrNull()
+                if (proof == null || !UnlockApproval.approve(this@MainActivity, attempt, proof)) {
+                    UnlockApproval.finish(this@MainActivity, attempt, "Approval expired. Try again.")
+                }
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                if (promptAttempt === attempt) promptCancellation = null
+                UnlockApproval.finish(this@MainActivity, attempt, errString.toString())
+            }
+        }
+        runCatching { prompt.authenticate(BiometricPrompt.CryptoObject(signingOperation), cancellation, mainExecutor, callback) }
+            .onFailure { UnlockApproval.finish(this, attempt, "Android could not start biometric approval.") }
+    }
+
+    private fun cancelPrompt() {
+        promptAttempt = null
+        promptCancellation?.cancel()
+        promptCancellation = null
+    }
+
+    private fun requestNotificationsOnce() {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
             !pairingPreferences().getBoolean("notification_prompted", false)
         ) {

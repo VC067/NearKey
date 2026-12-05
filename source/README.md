@@ -1,35 +1,23 @@
 # NearKey
 
-NearKey is a lightweight, offline utility designed to unlock an already signed-in Windows PC when its paired Android phone is nearby and unlocked. It also offers optional walk-away locking and adjustable Bluetooth sensitivity. The built-in Windows PIN and password options stay available.
+NearKey lets an enrolled Android phone approve sign-in to an already signed-in but locked Windows desktop over Bluetooth. Wake the PC, open the Windows sign-in screen, tap **Unlock PC** on the phone, and approve with biometrics.
 
-**v0.1.1 is an early prototype.** The builds and simulated tests have been checked. Automatic unlock, Bluetooth compatibility and runtime performance still need testing on a physical PC and phone.
+**v0.1.2 is a test build.** The desktop setup now verifies a live connection and shows the result. Bluetooth pairing, biometric approval, and sleep-to-unlock still need a test on your PC and phone.
 
-## Download
+## Requirements
 
-The v0.1.1 local test bundle includes the Windows installer and Android APK in the installers folder.
-
-| Device | Requirements |
-| --- | --- |
-| PC | Windows 11 x64, an awake PC with Bluetooth LE, and a password-backed local Windows account |
-| Phone | Android 15 or later, a secure screen lock, and support for Bluetooth LE advertising |
-
-The Windows installer is unsigned and requires administrator approval. The APK uses a prototype signing certificate.
+- Windows 11 x64 with Bluetooth LE and a password-backed local Windows account.
+- Android 15 or newer, Bluetooth LE advertising, and an enrolled Android Class 3 biometric, typically a fingerprint.
+- An existing Bluetooth bond between the phone and PC. NearKey works offline.
 
 ## Quick start
 
-1. Install NearKey on both devices, then pair them in Windows and Android Bluetooth settings.
-2. On Android, open **NearKey**, allow **Nearby devices**, select the PC, and tap **Start NearKey**.
-3. In **NearKey Settings** on the PC, enter the phone's public key and your local Windows account password. Check the experimental unlock box and select **Save and enable**.
-4. With Windows signed in, keep the unlocked phone beside it for a few seconds. To test a return, enable **Lock when the phone leaves range**, walk away, then come back with the phone unlocked.
+1. Install both packages and pair the devices in Windows Bluetooth settings.
+2. Open NearKey on Android and use **Choose computer** to select the paired PC.
+3. In **NearKey Settings** on Windows, paste the phone's public key, enter the local Windows account password, and select **Connect phone**.
+4. While Windows is still signed in, tap **Unlock PC** on the phone and approve. Wait for **Connected** in Windows settings.
+5. Test **Win + L** first. Open the Windows sign-in screen, tap **Unlock PC** again, and approve. Repeat the same steps after sleep. If Windows presents a **NearKey** sign-in button after approval, select it.
 
-See the [setup guide](docs/setup.md) for the first test, pairing troubleshooting, manual locking and removal.
+Windows can still accept your normal PIN or password. NearKey keeps the enrolled password encrypted on the PC and uses the built-in Windows sign-in pipeline. Each phone approval uses a fresh challenge and is valid for a single sign-in. Bluetooth signal strength offers an approximate proximity estimate.
 
-## How it works
-
-1. Windows estimates proximity from filtered Bluetooth signal readings and sends a fresh random challenge to the paired phone.
-2. The Android app checks that the phone is awake and unlocked. It signs the challenge with an Android Keystore key that requires an unlocked device.
-3. Windows verifies the signature against the enrolled public key. A short-lived approval lets the NearKey Credential Provider submit the local password to normal Windows sign-in. Windows may require a sign-in click.
-
-The password is encrypted on the PC using Windows DPAPI and never travels over Bluetooth. After **Win + L**, NearKey requires an observed departure and return before trying again. Bluetooth signal strength estimates proximity and offers no relay-resistant distance measurement.
-
-[Build from source](docs/build.md) · [Verification](docs/verification.md) · [Security](docs/security.md) · [MIT License](LICENSE)
+[Full setup and test guide](docs/setup.md) · [Build from source](docs/build.md) · [Verification](docs/verification.md) · [Security](docs/security.md) · [MIT License](LICENSE)

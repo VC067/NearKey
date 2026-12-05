@@ -9,6 +9,12 @@
 | Cross-build and package inspection | Source compiles for the target, package contains the expected files, and package size |
 | Physical Windows PC and Android phone | LogonUI behavior, actual BLE traffic, phone state enforcement, proximity accuracy, latency and resource use |
 
+## v0.1.2 phone biometric approval
+
+The Windows x64 cross-build passed. All three executables extracted from the 262,332-byte installer matched the staged Windows binaries. The 639,476-byte Android 0.1.2 APK compiled for Android 15 and passed APK v3 signature verification. The simulated proximity and single-use Windows grant suites both passed. A host test independently checked 32 valid and 32 truncated DER signatures against the Android wire encoder.
+
+Physical Bluetooth pairing, the Android biometric prompt, Windows Credential Provider behavior, and sleep-to-unlock still need hardware validation.
+
 ## v0.1.1 UI update
 
 | Artifact | v0.1.0 | v0.1.1 |
@@ -38,8 +44,8 @@ Run the portable tests from the repository root on a Linux or macOS C++20 host:
 ```sh
 c++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -I . tests/proximity_test.cpp -o /tmp/nearkey-proximity-test
 /tmp/nearkey-proximity-test
-c++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -I . tests/lock_policy_test.cpp -o /tmp/nearkey-lock-policy-test
-/tmp/nearkey-lock-policy-test
+c++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -I . tests/unlock_grant_test.cpp -o /tmp/nearkey-unlock-grant-test
+/tmp/nearkey-unlock-grant-test
 ```
 
 The source tests use synthetic inputs. The Windows CNG test also uses a fixed public fixture and makes no BLE or LogonUI calls. For a standalone x64 Windows CNG test, use an x64 Visual Studio developer command prompt from the repository root:
@@ -55,17 +61,19 @@ Start with a test Windows local account and confirm that its Windows password an
 
 | Scenario | Expected result |
 | --- | --- |
-| Pair, enable NearKey and return with phone unlocked after a qualifying departure | The already signed-in local console session unlocks with the paired phone. Record separately if Windows requires a click. |
+| Connect phone while Windows is unlocked, then approve | Settings show Connected only after the enrolled phone answers a fresh biometric challenge. No Windows credentials are submitted by this test. |
+| Open the Windows sign-in screen after Win + L, then tap Unlock PC and approve | The script-free local sign-in runs through the NearKey Credential Provider. Record whether Windows requires a click on the NearKey tile. |
+| Cancel or close the Android app during the biometric prompt | No new Windows sign-in grant is created. |
 | Paired phone close with its screen off or at its lock screen | Windows stays locked. Try waking the phone while keeping its keyguard on screen. |
 | Paired phone unlocked, across the room or beyond the wall | Windows stays locked at the chosen sensitivity. Test body shielding, pocket placement, and both sides of the wall. |
 | A nearby enrolled phone is replaced by a different phone | Windows stays locked. Removing the pairing from either device also prevents NearKey unlock. |
-| Press Win + L with the paired phone near and unlocked | Windows stays locked while the phone remains near, including through a brief signal fade or Bluetooth interruption. Verify re-arming using the documented departure procedure. |
-| Phone is locked during an unlock attempt | Run the transition at several offsets between approaching and the desktop becoming visible. Record any attempt that completes after the phone has locked and its timing. |
+| Press Win + L with the paired phone near and unlocked | Windows stays locked until you explicitly approve a new phone request. |
+| Phone is locked during an unlock attempt | Run the transition at several offsets between starting biometric approval and the desktop becoming visible. Record any attempt that completes after the phone has locked and its timing. |
 | Optional walk-away lock is enabled then disabled | When enabled, a qualifying departure locks the active desktop. When disabled, repeating the departure leaves the desktop unlocked. |
 | Windows restarts, account signs out, switches user or connects over Remote Desktop | Check that NearKey does not sign in to a new session, unlock someone else's session, or authenticate a remote session. |
 | Bluetooth disabled, phone service stopped, permission revoked, Windows service stopped, or phone restarts | Check that NearKey stops authorizing unlock, and verify fallback credentials remain usable. |
 | Windows password changed | A stale enrolled password cannot authorize Windows logon. Verify Windows fallback and re-enrollment using the new password. |
-| Windows or Android suspends and resumes | Verify that a completed earlier proof cannot authorize a later unlock, and that approved behavior resumes after fresh state and proof. |
+| Windows or Android suspends and resumes | Wake the PC and open its sign-in screen. Verify that Bluetooth restarts, that a fresh biometric approval works, and that no old approval survives sleep. |
 | Internet unavailable on both devices | Disable PC networking and phone Wi-Fi/mobile data while keeping Bluetooth available. Verify setup and unlock using only local communication. |
 | Remove NearKey or revoke enrollment | Verify fallback on a fresh lock and sign-in, and check that NearKey can no longer authorize unlock. |
 
@@ -78,7 +86,7 @@ Use the desktop in its ordinary environment during testing. Run trials at sensit
 | Windows installer under 5 MB | Exact final installer bytes, using 5,000,000 bytes as the cutoff |
 | Android APK under 3 MB | Exact final signed APK bytes, using 3,000,000 bytes as the cutoff |
 | Desktop RAM under 15 MB | Report idle and peak working set for NearKey background processes, plus the LogonUI working-set difference against a baseline. Keep private bytes as a separate figure. |
-| Unlock ideally under 1 second | Measure phone unlock to desktop visible while already in the eligible area as well as area entry to desktop visible with the phone already unlocked. Record at least 30 trials for each scenario, p50, p95, and failures. Separate screen-on, screen-off, and manual-click trials. |
+| Unlock ideally under 1 second | Measure from tapping Unlock PC to the Android prompt, and from successful biometric match to desktop visible. Record p50, p95 and failures separately for Win + L, wake from sleep, and final-click trials. |
 | Minimal desktop CPU | Compare a 30-minute idle baseline to 30 minutes with NearKey enabled. Add a short approach/departure trace and report system-normalized CPU and wakeups, if captured. |
 | Minimal Android battery use | Compare at least two matched overnight runs, with Bluetooth enabled in both and NearKey running only in the second. Keep other radios, location, charging, screen-off time, device position, and ambient conditions consistent. Log percentage or charge-counter change and battery statistics. |
 

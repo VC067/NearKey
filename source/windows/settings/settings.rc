@@ -14,7 +14,7 @@ BEGIN
     CONTROL "", -1, "Static", SS_ETCHEDHORZ, 16, 57, 296, 1
 
     LTEXT "Connect a phone", IDC_PAIRING_TITLE, 16, 66, 296, 14
-    LTEXT "Pair in Bluetooth settings, then paste the public key from the phone.", IDC_PAIRING_HELP, 16, 84, 296, 14
+    LTEXT "Pair in Windows Bluetooth settings. Paste the key shown on the phone.", IDC_PAIRING_HELP, 16, 84, 296, 14
     LTEXT "Phone &key", -1, 16, 104, 86, 11
     EDITTEXT IDC_PHONE_KEY, 112, 102, 200, 15, ES_AUTOHSCROLL
     LTEXT "Windows &password", -1, 16, 123, 90, 11
@@ -28,8 +28,9 @@ BEGIN
 
     LTEXT "Your password stays encrypted on this PC. Bluetooth range is approximate. Relays can forward the exchange.", IDC_SECURITY_NOTE, 16, 207, 296, 20
     CONTROL "I &agree to enable experimental nearby unlocking.", IDC_CONSENT, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 230, 296, 12
-    LTEXT "", IDC_STATUS, 16, 246, 296, 19, SS_NOPREFIX
+    LTEXT "", IDC_STATUS, 16, 246, 296, 21, SS_NOPREFIX
 
+    PUSHBUTTON "&Test connection", IDC_TEST_CONNECTION, 16, 271, 94, 17
     PUSHBUTTON "&Disable NearKey", IDC_DISABLE, 143, 271, 81, 17
-    DEFPUSHBUTTON "&Save and enable", IDC_ENROLL, 230, 271, 82, 17
+    DEFPUSHBUTTON "&Connect phone", IDC_ENROLL, 230, 271, 82, 17
 END

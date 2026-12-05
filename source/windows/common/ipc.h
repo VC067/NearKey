@@ -7,18 +7,23 @@ namespace nearkey {
 inline constexpr wchar_t kProviderPipe[] = LR"(\\.\pipe\NearKey.Provider.v1)";
 inline constexpr wchar_t kSettingsPipe[] = LR"(\\.\pipe\NearKey.Settings.v1)";
 inline constexpr uint32_t kProtocolVersion = 1;
+inline constexpr int kDefaultNearDbm = -65;
 inline constexpr wchar_t kServiceName[] = L"NearKey";
 
 enum class Command : uint32_t {
-    Probe = 1, Consume = 2, GetConfig = 3, SaveConfig = 4, RemoveConfig = 5
+    Probe = 1, Consume = 2, GetConfig = 3, SaveConfig = 4, RemoveConfig = 5, TestConnection = 6, ConnectionStatus = 7
 };
-enum class Code : uint32_t { Unavailable = 0, Ok = 1, Invalid = 2, Denied = 3, Failed = 4 };
+enum class Code : uint32_t {
+    Unavailable = 0, Ok = 1, Invalid = 2, Denied = 3, Failed = 4,
+    WaitingForPhone = 5, Approving = 6, Connected = 7, PhoneNotVerified = 8,
+    BluetoothUnavailable = 9, PhoneNotSeen = 10, PasswordRejected = 11
+};
 
 struct Request {
     uint32_t version = kProtocolVersion;
     Command command{};
     uint32_t session_id{};
-    int32_t near_dbm = -55;
+    int32_t near_dbm = kDefaultNearDbm;
     uint32_t autolock{};
     wchar_t sid[192]{};
     wchar_t account[257]{};
@@ -29,7 +34,7 @@ struct Request {
 struct Response {
     uint32_t version = kProtocolVersion;
     Code code{};
-    int32_t near_dbm = -55;
+    int32_t near_dbm = kDefaultNearDbm;
     uint32_t autolock{};
     wchar_t sid[192]{};
     wchar_t account[257]{};

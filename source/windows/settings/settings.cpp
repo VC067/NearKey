@@ -15,12 +15,14 @@ constexpr DWORD kSettingsTimeoutMs = 3000;
 constexpr int kMinThreshold = -85;
 constexpr int kMaxThreshold = -35;
 constexpr int kPhoneKeyLength = 128;
+constexpr UINT_PTR kConnectionTimer = 1;
 
 struct SettingsState {
     DWORD session_id{};
     wchar_t account[std::size(nearkey::Request{}.account)]{};
     std::array<wchar_t, kPhoneKeyLength + 1> phone_key{};
     bool enrolled{};
+    ULONGLONG test_until{};
     bool high_contrast{};
     HFONT title_font{};
     HFONT section_font{};
@@ -126,8 +128,9 @@ void ShowEnrollment(HWND dialog, SettingsState& state, const nearkey::Response& 
     SetDlgItemInt(dialog, IDC_RSSI, static_cast<UINT>(response.near_dbm), TRUE);
     CheckDlgButton(dialog, IDC_AUTO_LOCK, response.autolock ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_CONSENT, state.enrolled ? BST_CHECKED : BST_UNCHECKED);
-    SetDlgItemTextW(dialog, IDC_ENROLL, state.enrolled ? L"&Save changes" : L"&Save and enable");
+    SetDlgItemTextW(dialog, IDC_ENROLL, state.enrolled ? L"&Save changes" : L"&Connect phone");
     EnableWindow(GetDlgItem(dialog, IDC_DISABLE), state.enrolled);
+    EnableWindow(GetDlgItem(dialog, IDC_TEST_CONNECTION), state.enrolled);
 }
 
 bool ReadPhoneKey(HWND dialog, nearkey::Request& request) {
@@ -156,6 +159,61 @@ bool ReadThreshold(HWND dialog, nearkey::Request& request) {
     }
     request.near_dbm = static_cast<int32_t>(threshold);
     return true;
+}
+
+void FinishConnectionCheck(HWND dialog, SettingsState& state) {
+    KillTimer(dialog, kConnectionTimer);
+    state.test_until = 0;
+    EnableWindow(GetDlgItem(dialog, IDC_TEST_CONNECTION), state.enrolled);
+}
+
+void CheckConnection(HWND dialog, SettingsState& state, bool start) {
+    nearkey::Request request{};
+    request.session_id = state.session_id;
+    request.command = start ? nearkey::Command::TestConnection : nearkey::Command::ConnectionStatus;
+    nearkey::Response response{};
+    if (!nearkey::CallPipe(nearkey::kSettingsPipe, request, response, start ? kSettingsTimeoutMs : 180)) {
+        if (!start && GetTickCount64() < state.test_until) return;
+        FinishConnectionCheck(dialog, state);
+        SetStatus(dialog, L"The NearKey service could not be reached.");
+        return;
+    }
+
+    using nearkey::Code;
+    if (response.code == Code::WaitingForPhone || response.code == Code::Approving) {
+        if (start) {
+            if (!SetTimer(dialog, kConnectionTimer, 500, nullptr)) {
+                SetStatus(dialog, L"Could not show the connection result. Try Test connection again.");
+                return;
+            }
+            state.test_until = GetTickCount64() + 55'000;
+            EnableWindow(GetDlgItem(dialog, IDC_TEST_CONNECTION), FALSE);
+        }
+        SetStatus(dialog, response.code == Code::WaitingForPhone
+            ? L"On your phone, tap Unlock PC. Then approve with biometrics."
+            : L"Phone found. Complete the biometric prompt on your phone.");
+        return;
+    }
+
+    FinishConnectionCheck(dialog, state);
+    switch (response.code) {
+        case Code::Connected:
+            ShowAccount(dialog, state, L"Phone verified");
+            SetStatus(dialog, L"Connected. Lock Windows to try an unlock.");
+            break;
+        case Code::BluetoothUnavailable:
+            SetStatus(dialog, L"Windows Bluetooth is unavailable. Turn it on and test again.");
+            break;
+        case Code::PhoneNotSeen:
+            SetStatus(dialog, L"No nearby phone answered. Check Bluetooth pairing and retry beside the PC.");
+            break;
+        case Code::PhoneNotVerified:
+            SetStatus(dialog, L"Phone approval failed. Check the phone key and try Test connection again.");
+            break;
+        default:
+            SetStatus(dialog, L"Connection test ended. Keep Windows signed in and try again.");
+            break;
+    }
 }
 
 void EditEnrollment(HWND dialog, SettingsState& state) {
@@ -213,7 +271,12 @@ void EditEnrollment(HWND dialog, SettingsState& state) {
         return;
     }
     if (response.code == nearkey::Code::Invalid) {
-        SetStatus(dialog, L"Windows could not verify the account password or the phone key.");
+        SetStatus(dialog, L"The phone key is invalid. Copy it again from the Android app.");
+        return;
+    }
+    if (response.code == nearkey::Code::PasswordRejected) {
+        SetStatus(dialog, L"Windows did not accept the account password. Enter the password you use for this account.");
+        SetFocus(password_field);
         return;
     }
     if (response.code == nearkey::Code::Denied) {
@@ -230,9 +293,11 @@ void EditEnrollment(HWND dialog, SettingsState& state) {
     response.near_dbm = request.near_dbm;
     response.autolock = request.autolock;
     wcscpy_s(response.public_key_hex, request.public_key_hex);
+    FinishConnectionCheck(dialog, state);
     ShowEnrollment(dialog, state, response);
-    ShowAccount(dialog, state, L"Enabled");
-    SetStatus(dialog, L"Changes saved.");
+    ShowAccount(dialog, state, L"Saved");
+    if (needs_password) CheckConnection(dialog, state, true);
+    else SetStatus(dialog, L"Changes saved. Use Test connection to check your phone.");
 }
 
 void RemoveEnrollment(HWND dialog, SettingsState& state) {
@@ -246,6 +311,7 @@ void RemoveEnrollment(HWND dialog, SettingsState& state) {
         SetStatus(dialog, L"NearKey could not disable this enrollment.");
         return;
     }
+    FinishConnectionCheck(dialog, state);
     ShowEnrollment(dialog, state, nearkey::Response{});
     ShowAccount(dialog, state, L"Off");
     SetStatus(dialog, L"Enrollment removed.");
@@ -280,7 +346,7 @@ void InitializeDialog(HWND dialog, SettingsState& state) {
     }
     if (response.code == nearkey::Code::Ok) {
         ShowEnrollment(dialog, state, response);
-        ShowAccount(dialog, state, L"Enabled");
+        ShowAccount(dialog, state, L"Saved");
     } else if (response.code == nearkey::Code::Unavailable) {
         ShowAccount(dialog, state, L"Off");
     } else {
@@ -302,6 +368,10 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     }
     auto* state = reinterpret_cast<SettingsState*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (!state) return FALSE;
+    if (message == WM_TIMER && wparam == kConnectionTimer) {
+        CheckConnection(dialog, *state, false);
+        return TRUE;
+    }
     if (message == WM_DPICHANGED) UpdateFonts(dialog, *state, HIWORD(wparam));
     if (message == WM_SYSCOLORCHANGE || message == WM_SETTINGCHANGE) {
         state->high_contrast = IsHighContrast();
@@ -315,6 +385,9 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     switch (LOWORD(wparam)) {
         case IDC_ENROLL:
             EditEnrollment(dialog, *state);
+            return TRUE;
+        case IDC_TEST_CONNECTION:
+            CheckConnection(dialog, *state, true);
             return TRUE;
         case IDC_DISABLE:
             RemoveEnrollment(dialog, *state);

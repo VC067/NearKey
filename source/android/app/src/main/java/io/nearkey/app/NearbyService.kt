@@ -35,13 +35,17 @@ import java.util.UUID
 private val SERVICE_ID: UUID = UUID.fromString("96e66a00-3e54-46cb-b5f4-a7c41d78ae21")
 private val CHALLENGE_ID: UUID = UUID.fromString("96e66a01-3e54-46cb-b5f4-a7c41d78ae21")
 private val SIGNATURE_ID: UUID = UUID.fromString("96e66a02-3e54-46cb-b5f4-a7c41d78ae21")
+private val ARMED_ADVERTISEMENT_ID: UUID = UUID.fromString("96e66a04-3e54-46cb-b5f4-a7c41d78ae21")
 private const val HALF_SIZE = 16
 private const val FRAME_SIZE = 1 + HALF_SIZE
 private const val FIRST_FRAME_TTL_MS = 1_500L
 private const val SIGNATURE_TTL_MS = 1_500L
+private const val POST_PROOF_ADVERTISING_MS = 14_000L
+private const val POST_PROOF_CHECK_MS = 300L
 private const val DEFAULT_ATT_MTU = 23
 private const val MAX_ATT_MTU = 517
 private const val ATT_INSUFFICIENT_AUTHORIZATION = 0x08
+private const val ATT_APPROVAL_PENDING = 0x80
 private const val NOTIFICATION_ID = 1
 private const val NOTIFICATION_CHANNEL = "nearby"
 private const val STOP_ACTION = "io.nearkey.app.STOP"
@@ -76,19 +80,34 @@ class NearbyService : Service() {
     private var peerAddress: String? = null
     private var connected: BluetoothDevice? = null
     private var mtu = DEFAULT_ATT_MTU
+    private var exchangeAttempt: UnlockApproval.Attempt? = null
     private var firstHalf: ByteArray? = null
     private var firstReceivedAt = 0L
-    private var signature: ByteArray? = null
-    private var signatureAt = 0L
     private var nextOffset = 0
     private var running = false
+    private var gattReady = false
     private var advertised = false
-    private var receiverRegistered = false
+    private var advertiseArmedUntil = 0L
+    private var advertisementArmed: Boolean? = null
+    private var advertisement: AdvertiseCallback? = null
+    private var bluetoothReceiverRegistered = false
+    private var approvalReceiverRegistered = false
+    private val checkPostProof = object : Runnable {
+        override fun run() {
+            syncAdvertisement()
+            if (advertiseArmedUntil > SystemClock.elapsedRealtime()) main.postDelayed(this, POST_PROOF_CHECK_MS)
+        }
+    }
 
     private val bluetoothEvents = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> clearExchange()
+                Intent.ACTION_SCREEN_OFF -> {
+                    advertiseArmedUntil = 0L
+                    UnlockApproval.cancel(this@NearbyService)
+                    clearExchange()
+                    syncAdvertisement()
+                }
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
                     if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) !=
                         BluetoothAdapter.STATE_ON) fail("Bluetooth is off. Turn it on and start NearKey again.")
@@ -97,15 +116,12 @@ class NearbyService : Service() {
         }
     }
 
-    private val advertisingCallback = object : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-            if (!running) return
-            advertised = true
-            ServiceStatus.update(this@NearbyService, "Ready for the selected Windows computer.", true)
-        }
-
-        override fun onStartFailure(errorCode: Int) {
-            fail("Bluetooth advertising failed (code $errorCode).")
+    private val approvalChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val attempt = UnlockApproval.current()
+            if (exchangeAttempt !== attempt) clearExchange()
+            if (!UnlockApproval.foreground || attempt != null) advertiseArmedUntil = 0L
+            syncAdvertisement()
         }
     }
 
@@ -117,21 +133,8 @@ class NearbyService : Service() {
                     fail("Android could not register the NearKey Bluetooth service.")
                     return@post
                 }
-                val settings = AdvertiseSettings.Builder()
-                    .setConnectable(true)
-                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_LOW)
-                    .build()
-                val data = AdvertiseData.Builder()
-                    .addServiceUuid(ParcelUuid(SERVICE_ID))
-                    .build()
-                try {
-                    advertiser?.startAdvertising(settings, data, advertisingCallback)
-                } catch (_: SecurityException) {
-                    fail("Grant Nearby devices permission and start NearKey again.")
-                } catch (_: IllegalStateException) {
-                    fail("Bluetooth is unavailable. Turn it on and start NearKey again.")
-                }
+                gattReady = true
+                syncAdvertisement()
             }
         }
 
@@ -142,10 +145,17 @@ class NearbyService : Service() {
                         newState == BluetoothProfile.STATE_CONNECTED &&
                         device.address == peerAddress && device.bondState == BluetoothDevice.BOND_BONDED
                     ) {
-                        connected = device
-                        mtu = DEFAULT_ATT_MTU
-                        clearExchange()
+                        if (connected != device) {
+                            connected = device
+                            mtu = DEFAULT_ATT_MTU
+                            clearExchange()
+                        }
                     } else if (connected == device) {
+                        if (exchangeAttempt?.nonce != null) {
+                            exchangeAttempt?.let {
+                                UnlockApproval.finish(this@NearbyService, it, "Bluetooth disconnected. Try again.")
+                            }
+                        }
                         connected = null
                         mtu = DEFAULT_ATT_MTU
                         clearExchange()
@@ -176,16 +186,21 @@ class NearbyService : Service() {
             val frame = value.copyOf()
             main.post {
                 if (!running || !responseNeeded) return@post
+                val attempt = UnlockApproval.current()
                 val result = when {
-                    !canRespond(device) -> ATT_INSUFFICIENT_AUTHORIZATION
+                    attempt == null || !canRespond(device) -> ATT_INSUFFICIENT_AUTHORIZATION
                     characteristic.uuid != CHALLENGE_ID || preparedWrite ->
                         BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
                     offset != 0 -> BluetoothGatt.GATT_INVALID_OFFSET
                     frame.size != FRAME_SIZE -> BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
-                    else -> acceptChallenge(frame)
+                    else -> acceptChallenge(attempt, frame)
                 }
-                if (result != BluetoothGatt.GATT_SUCCESS && connected == device) clearExchange()
-                respond(device, requestId, result, 0, null)
+                if (result != BluetoothGatt.GATT_SUCCESS && connected == device &&
+                    exchangeAttempt?.nonce == null) clearExchange()
+                if (!respond(device, requestId, result, 0, null) && connected == device &&
+                    exchangeAttempt?.nonce != null) {
+                    finishExchange("Bluetooth disconnected. Try again.")
+                }
             }
         }
 
@@ -197,8 +212,8 @@ class NearbyService : Service() {
         ) {
             main.post {
                 if (!running) return@post
-                if (!canRespond(device)) {
-                    if (connected == device) clearExchange()
+                val attempt = UnlockApproval.current()
+                if (attempt == null || attempt !== exchangeAttempt || !canRespond(device)) {
                     respond(device, requestId, ATT_INSUFFICIENT_AUTHORIZATION, offset, null)
                     return@post
                 }
@@ -206,25 +221,39 @@ class NearbyService : Service() {
                     respond(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
                     return@post
                 }
-                val proof = signature
-                if (proof == null || SystemClock.elapsedRealtime() - signatureAt > SIGNATURE_TTL_MS) {
-                    clearExchange()
-                    respond(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
+                val proof = attempt.proof
+                if (proof == null) {
+                    val result = when {
+                        attempt.nonce == null -> ATT_INSUFFICIENT_AUTHORIZATION
+                        offset != 0 -> BluetoothGatt.GATT_INVALID_OFFSET
+                        else -> ATT_APPROVAL_PENDING
+                    }
+                    respond(device, requestId, result, offset, null)
+                    return@post
+                }
+                if (SystemClock.elapsedRealtime() - attempt.signedAt > SIGNATURE_TTL_MS) {
+                    finishExchange("Approval expired. Try again.")
+                    respond(device, requestId, ATT_INSUFFICIENT_AUTHORIZATION, offset, null)
                     return@post
                 }
                 if (offset != nextOffset || offset !in 0..proof.size) {
-                    clearExchange()
+                    finishExchange("Bluetooth transfer was interrupted. Try again.")
                     respond(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
                     return@post
                 }
                 val end = (offset + mtu - 1).coerceAtMost(proof.size)
                 val data = proof.copyOfRange(offset, end)
                 if (!respond(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, data)) {
-                    clearExchange()
+                    finishExchange("Bluetooth transfer was interrupted. Try again.")
                 } else {
                     nextOffset = end
                     // An exact multiple of MTU-1 requires a final empty blob to mark the end.
-                    if (data.size < mtu - 1) clearExchange()
+                    if (data.size < mtu - 1) {
+                        advertiseArmedUntil = SystemClock.elapsedRealtime() + POST_PROOF_ADVERTISING_MS
+                        main.removeCallbacks(checkPostProof)
+                        main.postDelayed(checkPostProof, POST_PROOF_CHECK_MS)
+                        finishExchange("Approval sent. Check your PC.")
+                    }
                 }
             }
         }
@@ -285,7 +314,9 @@ class NearbyService : Service() {
             }
             // Both actions are protected system broadcasts. Bluetooth is sent by a privileged process.
             registerReceiver(bluetoothEvents, events, RECEIVER_EXPORTED)
-            receiverRegistered = true
+            bluetoothReceiverRegistered = true
+            registerReceiver(approvalChanges, IntentFilter(STATUS_ACTION), RECEIVER_NOT_EXPORTED)
+            approvalReceiverRegistered = true
             running = true
             ServiceStatus.update(this, "Starting Bluetooth…", true)
             if (server?.addService(configuredService) != true) {
@@ -306,10 +337,12 @@ class NearbyService : Service() {
     override fun onDestroy() {
         if (running) ServiceStatus.update(this, "NearKey is stopped.", false)
         running = false
+        UnlockApproval.cancel(this)
         clearExchange()
         main.removeCallbacksAndMessages(null)
-        if (receiverRegistered) unregisterReceiver(bluetoothEvents)
-        runCatching { advertiser?.stopAdvertising(advertisingCallback) }
+        if (bluetoothReceiverRegistered) unregisterReceiver(bluetoothEvents)
+        if (approvalReceiverRegistered) unregisterReceiver(approvalChanges)
+        runCatching { advertisement?.let { advertiser?.stopAdvertising(it) } }
         runCatching { server?.close() }
         super.onDestroy()
     }
@@ -320,31 +353,90 @@ class NearbyService : Service() {
         return runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
     }
 
-    private fun acceptChallenge(frame: ByteArray): Int {
+    private fun acceptChallenge(attempt: UnlockApproval.Attempt, frame: ByteArray): Int {
+        if (attempt.nonce != null) return ATT_INSUFFICIENT_AUTHORIZATION
         val index = frame[0].toInt()
         if (index == 0) {
             clearExchange()
+            exchangeAttempt = attempt
             firstHalf = frame.copyOfRange(1, FRAME_SIZE)
             firstReceivedAt = SystemClock.elapsedRealtime()
             return BluetoothGatt.GATT_SUCCESS
         }
         val first = firstHalf
-        if (index != 1 || first == null || SystemClock.elapsedRealtime() - firstReceivedAt > FIRST_FRAME_TTL_MS) {
+        if (index != 1 || exchangeAttempt !== attempt || first == null ||
+            SystemClock.elapsedRealtime() - firstReceivedAt > FIRST_FRAME_TTL_MS) {
             return BluetoothGatt.GATT_FAILURE
         }
-        clearExchange()
+        firstHalf = null
         val nonce = first + frame.copyOfRange(1, FRAME_SIZE)
-        val result = runCatching { ProofKey.sign(this, nonce) }.getOrNull()
-        if (result == null || !phoneCanSign(this)) return BluetoothGatt.GATT_FAILURE
-        signature = result
-        signatureAt = SystemClock.elapsedRealtime()
-        return BluetoothGatt.GATT_SUCCESS
+        return if (UnlockApproval.receive(this, attempt, nonce)) {
+            BluetoothGatt.GATT_SUCCESS
+        } else {
+            ATT_INSUFFICIENT_AUTHORIZATION
+        }
     }
 
     private fun clearExchange() {
+        exchangeAttempt = null
         firstHalf = null
-        signature = null
         nextOffset = 0
+    }
+
+    private fun finishExchange(message: String) {
+        exchangeAttempt?.let { UnlockApproval.finish(this, it, message) }
+        clearExchange()
+    }
+
+    private fun syncAdvertisement() {
+        if (!running || !gattReady) return
+        val canAdvertiseApproval = UnlockApproval.foreground && phoneCanSign(this)
+        if (!canAdvertiseApproval) advertiseArmedUntil = 0L
+        val armed = canAdvertiseApproval && (UnlockApproval.current() != null ||
+            advertiseArmedUntil > SystemClock.elapsedRealtime())
+        if (advertisementArmed == armed) return
+        startAdvertisement(armed, retryAllowed = true)
+    }
+
+    private fun startAdvertisement(armed: Boolean, retryAllowed: Boolean) {
+        val radio = advertiser ?: return
+        val callback = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+                if (!running || advertisement !== this || advertised) return
+                advertised = true
+                ServiceStatus.update(this@NearbyService, "Bluetooth is ready.", true)
+            }
+
+            override fun onStartFailure(errorCode: Int) {
+                if (!running || advertisement !== this) return
+                if (retryAllowed && errorCode == ADVERTISE_FAILED_TOO_MANY_ADVERTISERS) {
+                    main.postDelayed({
+                        if (running && advertisement === this) startAdvertisement(armed, retryAllowed = false)
+                    }, 250L)
+                } else {
+                    fail("Bluetooth advertising failed (code $errorCode).")
+                }
+            }
+        }
+        val settings = AdvertiseSettings.Builder()
+            .setConnectable(true)
+            .setAdvertiseMode(if (armed) AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY else
+                AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_LOW)
+            .build()
+        val data = AdvertiseData.Builder()
+            .addServiceUuid(ParcelUuid(if (armed) ARMED_ADVERTISEMENT_ID else SERVICE_ID))
+            .build()
+        try {
+            advertisement?.let(radio::stopAdvertising)
+            advertisement = callback
+            advertisementArmed = armed
+            radio.startAdvertising(settings, data, callback)
+        } catch (_: SecurityException) {
+            fail("Grant Nearby devices permission and try again.")
+        } catch (_: IllegalStateException) {
+            fail("Bluetooth is unavailable. Turn it on and try again.")
+        }
     }
 
     private fun respond(
@@ -359,6 +451,7 @@ class NearbyService : Service() {
     }
 
     private fun fail(message: String) {
+        UnlockApproval.cancel(this, message)
         ServiceStatus.update(this, message, false)
         running = false
         clearExchange()
@@ -376,7 +469,7 @@ class NearbyService : Service() {
         return Notification.Builder(this, NOTIFICATION_CHANNEL)
             .setSmallIcon(R.drawable.ic_nearkey)
             .setContentTitle("NearKey is running")
-            .setContentText("Ready to respond to your paired Windows computer.")
+            .setContentText("Open NearKey to approve a Windows unlock.")
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .setOngoing(true)

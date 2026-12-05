@@ -21,16 +21,17 @@ public:
     void Stop() noexcept;
     void Reset() noexcept;
     bool IsHealthy() const noexcept;
-    bool Near() const noexcept;
-    bool AuthenticatedNear() const noexcept;
+    bool Ready() const noexcept;
+    bool AuthenticatedNear(bool require_armed = false) const noexcept;
     bool Away() const noexcept;
-    bool ObservedDeparture(std::chrono::steady_clock::time_point since) const noexcept;
 
-    // Returns an untrusted candidate signature. The caller must verify it
-    // against the enrolled key and challenge before calling MarkAuthenticated.
+    // An armed nearby peer must return a signature and provide fresh proximity
+    // observations. The caller must verify the signature before marking it.
+    using CancelCheck = bool (*)(void*) noexcept;
     std::optional<std::array<std::uint8_t, 64>> Exchange(
         const std::array<std::uint8_t, 32>& nonce,
-        std::chrono::milliseconds timeout) noexcept;
+        std::chrono::milliseconds timeout,
+        CancelCheck cancelled = nullptr, void* context = nullptr) noexcept;
     bool MarkAuthenticated() noexcept;
 
 private:

@@ -1,11 +1,11 @@
 # NearKey security model
 
-NearKey combines proof that an enrolled phone can sign a fresh challenge with a nearby Bluetooth signal. The phone's proof and the Bluetooth signal serve different purposes. The proof identifies the enrolled key and records that Android allowed it to sign at that instant. The signal is a proximity estimate.
+NearKey combines proof that an enrolled phone can sign a fresh challenge with a nearby Bluetooth signal. The phone's proof and the Bluetooth signal serve different purposes. The proof identifies the enrolled key and records a user-approved Android biometric operation. The signal is a proximity estimate.
 
 ## Enrollment and Windows authentication
 
 - Copy the enrollment public key directly from the Android app during an administrator-authorized setup. The desktop pins that key. A Bluetooth name, address, and advertisement alone are insufficient for enrollment or authentication.
-- The phone keeps the P-256 signing key in Android Keystore. Android 15 or newer is required for the unlocked-device key policy. The app also checks the current keyguard state when handling a challenge and limits GATT access to the selected bonded peer. Android lock state is a snapshot and can change after signing.
+- The phone keeps the P-256 signing key in Android Keystore. Android 15 or newer is required for the unlocked-device key policy. An Android BiometricPrompt CryptoObject authorizes each signature with an enrolled Class 3 biometric. An explicit Unlock PC action and an active foreground app are required. The app also checks the keyguard state and limits GATT access to the selected bonded peer. Android lock state can change after the proof has been sent.
 - The Windows Credential Provider is an additional sign-in option. The Winlogon and LSA pipeline still validates the enrolled local account's password. The BLE signature gates the provider locally and contains no Windows password. Keep a Windows system sign-in option enabled.
 - The service stores the enrolled configuration and password in a Windows registry value protected with user-scope DPAPI under `LocalSystem`. The service protects the registry key against access by standard user accounts. NearKey's trust model includes the Windows administrator, Windows system processes, Android OS, Bluetooth stacks, and supported device firmware. A compromise of these components is outside its protection.
 - A valid NearKey proof applies to the enrolled account's current, locked console session. It must not be reused for a new sign-in, a different user or session, Remote Desktop, or a later lock cycle. The Windows provider usage scenario alone is insufficient to make this distinction because Windows 10 merged the interactive logon and workstation-unlock scenarios.
@@ -15,7 +15,9 @@ NearKey combines proof that an enrolled phone can sign a fresh challenge with a 
 1. The desktop uses the Windows system random number generator to generate a new 32-byte challenge. It sends two GATT writes, each containing a one-byte index (`00` or `01`) and the corresponding 16 bytes of the challenge. There is at most one live attempt per exchange.
 2. The signed message is the 17-byte ASCII string `NearKey unlock v1`, one `00` byte, and the 32 challenge bytes in that order. Android uses ECDSA with SHA-256 and curve P-256 (`secp256r1`).
 3. The public key is 64 bytes containing `x || y`. The GATT response is 64 bytes containing `r || s`, with reads using offsets as required by the transport. Each integer is an unsigned 32-byte big-endian value. The wire form contains neither a SEC1 point prefix nor an ASN.1 signature wrapper.
-4. The desktop checks the response against its own current challenge and pinned key within a two-second attempt window. A response to an expired, completed, or replaced challenge cannot authorize a subsequent attempt. A successful response authorizes one credential submission for up to 850 ms in the same locked session, subject to current session checks and proximity observations refreshed by the service. The phone can change state between the last GATT read and Windows submission.
+4. The desktop checks the response against its own current challenge and pinned key within a 25-second attempt window. A response to an expired, completed, or replaced challenge cannot authorize a subsequent attempt. A successful response authorizes one credential submission for up to 12 seconds in the same locked session, subject to current session checks and recent nearby advertisements from the approval window. The phone stops advertising approval if it locks or leaves the app. Advertisements are unsigned and approval briefly spans devices, so these signals cannot give a cryptographic proof of continued phone state.
+
+A connection test exercises the same proof with an already-unlocked desktop. The service records the result as a test and never issues a credential grant from that exchange.
 
 ## Threats and limits
 
@@ -24,11 +26,11 @@ NearKey combines proof that an enrolled phone can sign a fresh challenge with a 
 | Replayed BLE response | The old signature applies to a different nonce. A repeated response within one attempt cannot create another grant. |
 | Cloned advertisement or altered Bluetooth address | Discovery may be triggered. The discovered peer still needs a valid response under the pinned phone key. |
 | Phone locks, loses Bluetooth, or stops its companion service | New unlock attempts require a fresh response from the phone. A proof already in flight can only be accepted within the short attempt window. |
-| User presses Win + L | Windows exposes a session-lock notification without identifying Win + L as the origin. On ordinary locks, NearKey waits until it observes a weak signal from an address it previously authenticated and then a return to proximity. Injected signal measurements can undermine this rearm heuristic. A freshly started service observing an already locked desktop waits for a regular Windows sign-in. |
-| Nearby person and an unlocked enrolled phone | NearKey can unlock without checking the identity of the person at the keyboard. Physical access to either device matters while using automatic unlock. |
+| User presses Win + L | The session lock invalidates earlier approvals. A fresh Android biometric request can unlock this session after Win + L or sleep. Old approvals and proximity by itself cannot unlock it. |
+| Nearby person and an unlocked enrolled phone | The enrolled phone owner must approve with biometrics. The person at the PC sees the authorized desktop after Windows signs in. |
 | Weak signal, adjacent room, pocket, antenna change, loose adapter | RSSI varies across phones and surroundings. Calibration, hysteresis and genuine hardware trials reduce false triggers. An RSSI threshold does not describe a physical perimeter. |
 | Real-time BLE relay | A valid fresh signature may be forwarded from a remote phone. A short expiry and a stable high RSSI filter stale transactions and accidental matches. They cannot establish a relay-resistant distance bound. |
-| Radio interference or intentional denial of service | Automatic unlock can fail. Standard Windows sign-in remains available. |
+| Radio interference or intentional denial of service | Phone-approved sign-in can fail. Standard Windows sign-in remains available. |
 
 ## Relay mitigation research
 
@@ -49,6 +51,7 @@ Android also documents provisioned secure timestamp sequence for UWB. It require
 - [Microsoft Windows session change notifications](https://learn.microsoft.com/en-us/windows/win32/termserv/wm-wtssession-change)
 - [Microsoft BLE advertisements and limitations of RSSI estimates](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/ble-beacon)
 - [Android Keystore unlocked-device policy](https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder#setUnlockedDeviceRequired(boolean))
+- [Android per-operation biometric CryptoObject](https://developer.android.com/reference/android/hardware/biometrics/BiometricPrompt.CryptoObject)
 - [Android keyguard lock states](https://developer.android.com/reference/android/app/KeyguardManager)
 - [Bluetooth SIG Channel Sounding](https://www.bluetooth.com/learn-about-bluetooth/feature-enhancements/channel-sounding/)
 - [Bluetooth Core 6.2 feature overview](https://www.bluetooth.com/bluetooth-core-6-2-feature-overview/)

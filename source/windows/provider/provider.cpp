@@ -38,7 +38,7 @@ struct FieldInfo {
 const FieldInfo kFields[]{
     {CPFT_TILE_IMAGE, L"NearKey", CPFG_CREDENTIAL_PROVIDER_LOGO},
     {CPFT_SMALL_TEXT, L"NearKey", CPFG_CREDENTIAL_PROVIDER_LABEL},
-    {CPFT_LARGE_TEXT, L"Unlock with NearKey", GUID{}},
+    {CPFT_LARGE_TEXT, L"Phone approved. Sign in with NearKey", GUID{}},
     {CPFT_SUBMIT_BUTTON, L"Unlock", GUID{}},
 };
 

@@ -6,7 +6,7 @@
 namespace nearkey {
 struct Configuration {
     uint32_t version = kProtocolVersion;
-    int32_t near_dbm = -55;
+    int32_t near_dbm = kDefaultNearDbm;
     uint32_t autolock{};
     wchar_t sid[192]{};
     wchar_t account[257]{};

@@ -67,6 +67,10 @@ public:
         return samples_[0].dbm >= near_dbm_ || samples_[1].dbm >= near_dbm_;
     }
 
+    bool NearSince(TimePoint now, TimePoint since) const {
+        return Near(now) && samples_[0].time >= since;
+    }
+
     bool Away(TimePoint now) const {
         return was_near_ && (away_ || (count_ != 0 &&
             now - samples_[count_ - 1].time >= kWalkAwayTime));

@@ -21,11 +21,11 @@ InstallDir "$PROGRAMFILES64\NearKey"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 ShowInstDetails show
-VIProductVersion "0.1.1.0"
+VIProductVersion "0.1.2.0"
 VIAddVersionKey "ProductName" "NearKey"
 VIAddVersionKey "FileDescription" "NearKey Prototype Setup"
-VIAddVersionKey "FileVersion" "0.1.1"
-VIAddVersionKey "ProductVersion" "0.1.1"
+VIAddVersionKey "FileVersion" "0.1.2"
+VIAddVersionKey "ProductVersion" "0.1.2"
 VIAddVersionKey "LegalCopyright" "NearKey contributors"
 
 Page license
@@ -87,7 +87,7 @@ Section "NearKey"
   WriteRegStr HKLM "${PROVIDER_KEY}" "" "NearKey"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "${APP_KEY}" "DisplayName" "NearKey Prototype"
-  WriteRegStr HKLM "${APP_KEY}" "DisplayVersion" "0.1.1"
+  WriteRegStr HKLM "${APP_KEY}" "DisplayVersion" "0.1.2"
   WriteRegStr HKLM "${APP_KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
   WriteRegDWORD HKLM "${APP_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${APP_KEY}" "NoRepair" 1

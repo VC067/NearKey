@@ -12,7 +12,7 @@ import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 
-private const val KEY_ALIAS = "nearkey.unlock.p256.v1"
+private const val KEY_ALIAS = "nearkey.unlock.p256.biometric.v2"
 private const val KEY_STORE = "AndroidKeyStore"
 private const val COORDINATE_BYTES = 32
 private const val HEX_DIGITS = "0123456789abcdef"
@@ -35,6 +35,9 @@ internal object ProofKey {
                 .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
                 .setDigests(KeyProperties.DIGEST_SHA256)
                 .setUnlockedDeviceRequired(true)
+                .setUserAuthenticationRequired(true)
+                .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                .setInvalidatedByBiometricEnrollment(true)
                 .build()
             KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, KEY_STORE).apply {
                 initialize(spec)
@@ -55,15 +58,17 @@ internal object ProofKey {
     }
 
     @Synchronized
-    fun sign(context: Context, nonce: ByteArray): ByteArray? {
-        if (nonce.size != COORDINATE_BYTES || !phoneCanSign(context)) return null
+    fun prepareSignature(context: Context): Signature? {
+        if (!phoneCanSign(context)) return null
         val key = keyStore().getKey(KEY_ALIAS, null) as? PrivateKey ?: return null
-        val der = Signature.getInstance("SHA256withECDSA").run {
-            initSign(key)
-            update(UNLOCK_CONTEXT)
-            update(nonce)
-            sign()
-        }
+        return Signature.getInstance("SHA256withECDSA").apply { initSign(key) }
+    }
+
+    fun finishSignature(context: Context, authorized: Signature, nonce: ByteArray): ByteArray? {
+        if (nonce.size != COORDINATE_BYTES || !phoneCanSign(context)) return null
+        authorized.update(UNLOCK_CONTEXT)
+        authorized.update(nonce)
+        val der = authorized.sign()
         if (!phoneCanSign(context)) return null
         return p256DerToRaw(der)
     }
