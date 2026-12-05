@@ -13,6 +13,8 @@
 
 The Windows x64 cross-build passed. All three executables extracted from the 262,332-byte installer matched the staged Windows binaries. The 639,476-byte Android 0.1.2 APK compiled for Android 15 and passed APK v3 signature verification. The simulated proximity and single-use Windows grant suites both passed. A host test independently checked 32 valid and 32 truncated DER signatures against the Android wire encoder.
 
+The 278,210-byte Windows launcher built with NSIS 3.11. Its manifest opens it as the current user, and the three embedded x64 programs matched the original v0.1.2 installer byte for byte. The launcher and classic setup builds both compiled. Launching, approving elevation, installing, and removing the launcher on Windows still need a real-device test.
+
 Physical Bluetooth pairing, the Android biometric prompt, Windows Credential Provider behavior, and sleep-to-unlock still need hardware validation.
 
 ## v0.1.1 UI update

@@ -1,0 +1,29 @@
+name: Publish NearKey v0.1.2 Windows launcher
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-v0.1.2.yml']
+permissions:
+  contents: write
+concurrency: publish-nearkey-v0.1.2
+jobs:
+  release:
+    if: github.repository == 'VC067/NearKey'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download and verify the Windows launcher
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --retry 3 \
+            "https://raw.githubusercontent.com/VC067/NearKey/$GITHUB_SHA/installers/NearKey.exe" \
+            --output NearKey.exe
+          sha256sum --check <<'CHECKSUM'
+          8ca965100c3cd301c276d71d607e5ae5fa0d4135dde18eff895e29b4afd1ba08  NearKey.exe
+          CHECKSUM
+      - name: Attach the launcher to v0.1.2
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload v0.1.2 'NearKey.exe#NearKey.exe (Windows launcher)'

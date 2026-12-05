@@ -6,8 +6,9 @@ password, plus Android 15+ with an enrolled strong biometric.
 INSTALL AND CONNECT
 1. If you installed an earlier NearKey build, uninstall both NearKey
    apps first. The Android test certificate and phone key changed.
-2. Install both packages from the installers folder. Pair your phone
-   and PC in Windows and Android Bluetooth settings.
+2. Open NearKey.exe and select Enable Windows unlock. Approve the
+   Windows administrator prompt. Install the Android APK, then pair
+   your phone and PC in Bluetooth settings.
 3. On the phone, open NearKey, tap Choose computer, and select the PC.
    Allow Nearby devices and copy the phone public key.
 4. On the already signed-in PC, open NearKey Settings. Paste the phone

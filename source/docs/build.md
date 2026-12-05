@@ -15,7 +15,14 @@ $output = Join-Path $PWD 'dist\NearKey-Setup-x64-0.1.2.exe'
 makensis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$output" installer/NearKey.nsi
 ```
 
-The installer includes the service, provider and settings executables. Windows runtime libraries are linked statically. The installer registers an additional Credential Provider and installs a LocalSystem service. The prototype installer is unsigned. Sign a distributed Windows release with your own publisher certificate.
+To build the one-EXE launcher using the same Windows payload, run:
+
+```powershell
+$launcher = Join-Path $PWD 'dist\NearKey.exe'
+makensis /DNEARKEY_LAUNCHER "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$launcher" installer/NearKey.nsi
+```
+
+Both Windows packages include the service, provider and settings executables. Windows runtime libraries are linked statically. The installer registers an additional Credential Provider and installs a LocalSystem service. The prototype installer is unsigned. Sign a distributed Windows release with your own publisher certificate.
 
 Use a separate build directory if switching between generators. For a Linux cross-build with a Windows SDK and clang-cl toolchain, use a Windows-targeting CMake toolchain and replace the NSIS `/D` flag with `-D`. A successful cross-build does not exercise Windows or Bluetooth APIs.
 

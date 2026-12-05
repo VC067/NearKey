@@ -8,13 +8,20 @@ If you installed v0.1.1 or earlier, uninstall NearKey on Windows and Android bef
 
 ## Connect once
 
-1. Extract the test bundle. Install the Windows setup EXE on the PC and the Android APK on the phone. The Windows installer is unsigned. Android may ask for installation permission for the app that opened the APK.
+1. Download **NearKey.exe** and the Android APK from the v0.1.2 prerelease. Open NearKey on the PC, select **Enable Windows unlock**, and approve the administrator prompt. The launcher is unsigned. Install the APK on your phone. Android may ask for installation permission for the app that opened it.
 2. Pair the PC and phone from Windows and Android Bluetooth settings. Make sure both devices show the same pairing code. Put the phone next to the PC for the first test.
 3. Open **NearKey** on Android. Tap **Choose computer**, allow **Nearby devices** if asked, and select your PC. Copy the **Phone public key**.
-4. While the PC is signed in, open **NearKey Settings** from the Start menu. Paste the public key, enter the local Windows account password, check the experimental unlock box, and choose **Connect phone**.
+4. While the PC is signed in, open **NearKey Settings** using **Open settings** in the launcher or the Start menu. Paste the public key, enter the local Windows account password, check the experimental unlock box, and choose **Connect phone**.
 5. Leave Windows settings open. On the phone, tap **Unlock PC**, keep NearKey visible, and approve with the Android biometric prompt. On the phone, **Approval sent** means Windows received the proof bytes. On the PC, wait for **Connected**, which means Windows verified the signature. The connection check keeps your current desktop session open.
 
 If you miss the connection window, choose **Test connection** in Windows settings and try step 5 again.
+
+## Manage the Windows installation
+
+NearKey.exe can stay in your Downloads folder. Windows installs the service and sign-in components under `C:\Program Files\NearKey`.
+
+- If v0.1.2 is already installed, use **Open settings**. The launcher can manage the existing installation. Windows may ask for administrator approval when opening settings separately.
+- Choose **Remove NearKey** in the launcher or uninstall **NearKey Prototype** from Windows **Installed apps**. Removing NearKey clears its saved enrollment. Your Windows PIN and password options stay available.
 
 ## Test Win + L, then sleep
 

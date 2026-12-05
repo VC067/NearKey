@@ -15,21 +15,30 @@ Unicode true
 !define PROVIDER_KEY "Software\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\${CLSID}"
 !define CLASS_KEY "Software\Classes\CLSID\${CLSID}"
 
-Name "NearKey Prototype"
 OutFile "${OUTPUT_FILE}"
 InstallDir "$PROGRAMFILES64\NearKey"
-RequestExecutionLevel admin
 SetCompressor /SOLID lzma
+CRCCheck force
 ShowInstDetails show
 VIProductVersion "0.1.2.0"
 VIAddVersionKey "ProductName" "NearKey"
-VIAddVersionKey "FileDescription" "NearKey Prototype Setup"
 VIAddVersionKey "FileVersion" "0.1.2"
 VIAddVersionKey "ProductVersion" "0.1.2"
 VIAddVersionKey "LegalCopyright" "NearKey contributors"
 
-Page license
-LicenseData "../LICENSE"
+!ifdef NEARKEY_LAUNCHER
+  Name "NearKey"
+  RequestExecutionLevel user
+  VIAddVersionKey "FileDescription" "NearKey Launcher"
+  !include "Launcher.nsh"
+  Page custom LauncherPage
+!else
+  Name "NearKey Prototype"
+  RequestExecutionLevel admin
+  VIAddVersionKey "FileDescription" "NearKey Prototype Setup"
+  Page license
+  LicenseData "../LICENSE"
+!endif
 Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
@@ -48,6 +57,12 @@ Function .onInit
     MessageBox MB_ICONSTOP "NearKey requires Windows 11 x64."
     Abort
   ${EndIf}
+  !ifdef NEARKEY_LAUNCHER
+    Call InitializeLauncher
+    ${If} $EnableMode != 1
+      Return
+    ${EndIf}
+  !endif
   ReadRegStr $0 HKLM "${APP_KEY}" "UninstallString"
   ${If} $0 != ""
     MessageBox MB_ICONSTOP "Uninstall the installed NearKey prototype before installing this build."
@@ -59,6 +74,12 @@ Function .onInit
 FunctionEnd
 
 Section "NearKey"
+  !ifdef NEARKEY_LAUNCHER
+    ${If} $EnableMode != 1
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  !endif
   SetRegView 64
   SetShellVarContext all
   SetOutPath "$INSTDIR"
@@ -112,8 +133,17 @@ Section "NearKey"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir /REBOOTOK "$INSTDIR"
     SetErrorLevel 1
+    !ifdef NEARKEY_LAUNCHER
+      MessageBox MB_ICONSTOP "NearKey could not enable Windows unlock. If you just removed it, restart Windows and try again."
+    !endif
     Abort
   installed:
+    !ifdef NEARKEY_LAUNCHER
+      ClearErrors
+      Exec '"$INSTDIR\NearKeySettings.exe"'
+      IfErrors 0 +2
+        MessageBox MB_ICONINFORMATION "Windows unlock is enabled. Open NearKey Settings to pair your phone."
+    !endif
 SectionEnd
 
 Section "Uninstall"
