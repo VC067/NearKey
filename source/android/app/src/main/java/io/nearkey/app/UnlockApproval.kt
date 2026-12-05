@@ -5,18 +5,30 @@ import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import java.util.UUID
 
 private const val APPROVAL_TTL_MS = 30_000L
 
-/** Foreground Activity and BLE service share this state on the main looper. */
+/** The Activity and BLE service share this state on the main looper. */
 internal object UnlockApproval {
-    class Attempt internal constructor(internal val expiresAt: Long) {
+    class Attempt internal constructor(
+        internal val expiresAt: Long,
+        val desktopToken: String? = null,
+        val computerName: String? = null
+    ) {
+        val fromDesktop get() = desktopToken != null
+        var reviewed = !fromDesktop
+            private set
         var nonce: ByteArray? = null
             private set
         var proof: ByteArray? = null
             private set
         var signedAt: Long = 0
             private set
+
+        internal fun markReviewed() {
+            reviewed = true
+        }
 
         internal fun setChallenge(bytes: ByteArray) {
             nonce = bytes
@@ -37,11 +49,13 @@ internal object UnlockApproval {
     var feedback: String? = null
         private set
 
-    fun current(): Attempt? = attempt?.takeIf { foreground && SystemClock.elapsedRealtime() < it.expiresAt }
+    fun pending(): Attempt? = attempt?.takeIf { SystemClock.elapsedRealtime() < it.expiresAt }
+
+    fun current(): Attempt? = pending()?.takeIf { foreground && it.reviewed }
 
     fun setActivityForeground(context: Context, visible: Boolean) {
         foreground = visible
-        if (!visible && attempt != null) {
+        if (!visible && attempt?.reviewed == true) {
             cancel(context)
         } else {
             notifyStatus(context)
@@ -49,21 +63,30 @@ internal object UnlockApproval {
     }
 
     fun arm(context: Context): Attempt {
-        val app = context.applicationContext
-        val newAttempt = Attempt(SystemClock.elapsedRealtime() + APPROVAL_TTL_MS)
-        timeout?.let(main::removeCallbacks)
-        attempt = newAttempt
-        feedback = null
-        timeout = Runnable {
-            finish(app, newAttempt, "Request timed out. Open Windows sign-in or Test connection, then try again.")
-        }
-            .also { main.postDelayed(it, APPROVAL_TTL_MS) }
-        notifyStatus(app)
-        return newAttempt
+        val owner = Attempt(SystemClock.elapsedRealtime() + APPROVAL_TTL_MS)
+        begin(context, owner, "Request timed out. Open Windows sign-in or Test connection, then try again.")
+        return owner
+    }
+
+    fun receiveDesktop(context: Context, nonce: ByteArray, computerName: String): Attempt? {
+        if (pending() != null) return null
+        val owner = Attempt(SystemClock.elapsedRealtime() + APPROVAL_TTL_MS, UUID.randomUUID().toString(), computerName)
+        owner.setChallenge(nonce)
+        begin(context, owner, "Windows request expired. Select NearKey on Windows to try again.")
+        return owner
+    }
+
+    fun reviewDesktop(context: Context, token: String): Boolean {
+        val owner = pending() ?: return false
+        if (owner.desktopToken != token || owner.reviewed || !foreground || !phoneCanSign(context) ||
+            !context.desktopRequestsEnabled() || !context.desktopNotificationsAvailable()) return false
+        owner.markReviewed()
+        notifyStatus(context)
+        return true
     }
 
     fun receive(context: Context, owner: Attempt, nonce: ByteArray): Boolean {
-        if (current() !== owner || owner.nonce != null) return false
+        if (current() !== owner || owner.fromDesktop || owner.nonce != null) return false
         owner.setChallenge(nonce)
         notifyStatus(context)
         return true
@@ -89,7 +112,17 @@ internal object UnlockApproval {
         attempt?.let { finish(context, it, message) }
     }
 
-    private fun notifyStatus(context: Context) {
+    private fun begin(context: Context, owner: Attempt, timeoutMessage: String) {
+        val app = context.applicationContext
+        timeout?.let(main::removeCallbacks)
+        attempt = owner
+        feedback = null
+        timeout = Runnable { finish(app, owner, timeoutMessage) }
+            .also { main.postDelayed(it, APPROVAL_TTL_MS) }
+        notifyStatus(app)
+    }
+
+    internal fun notifyStatus(context: Context) {
         context.sendBroadcast(Intent(STATUS_ACTION).setPackage(context.packageName))
     }
 }

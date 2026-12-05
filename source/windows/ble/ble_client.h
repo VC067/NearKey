@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 
 namespace nearkey {
 
@@ -22,16 +23,20 @@ public:
     void Reset() noexcept;
     bool IsHealthy() const noexcept;
     bool Ready() const noexcept;
+    bool Requestable() const noexcept;
     bool AuthenticatedNear(bool require_armed = false) const noexcept;
     bool Away() const noexcept;
 
-    // An armed nearby peer must return a signature and provide fresh proximity
-    // observations. The caller must verify the signature before marking it.
+    // Desktop requests discover only nearby peers advertising explicit
+    // opt-in. All peers must advertise fresh armed presence after proof.
+    enum class Initiator { Phone, Desktop };
     using CancelCheck = bool (*)(void*) noexcept;
     std::optional<std::array<std::uint8_t, 64>> Exchange(
         const std::array<std::uint8_t, 32>& nonce,
         std::chrono::milliseconds timeout,
-        CancelCheck cancelled = nullptr, void* context = nullptr) noexcept;
+        CancelCheck cancelled = nullptr, void* context = nullptr,
+        Initiator initiator = Initiator::Phone,
+        std::span<const std::uint8_t> recipient = {}) noexcept;
     bool MarkAuthenticated() noexcept;
 
 private:

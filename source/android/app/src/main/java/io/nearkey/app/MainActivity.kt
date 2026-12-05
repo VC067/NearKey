@@ -32,6 +32,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
@@ -47,12 +48,15 @@ class MainActivity : Activity() {
     private lateinit var choosePeer: Button
     private lateinit var unlockPc: Button
     private lateinit var stopBluetooth: Button
+    private lateinit var desktopRequests: Switch
+    private lateinit var desktopRequestHint: TextView
     private var displayedKey: String? = null
     private var keyLoading = false
     private var foreground = false
     private var biometricStatus = BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE
     private var promptAttempt: UnlockApproval.Attempt? = null
     private var promptCancellation: CancellationSignal? = null
+    private var pendingReviewToken: String? = null
 
     private val statusChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = refreshStatus()
@@ -60,6 +64,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        createDesktopNotificationChannel()
+        readReviewIntent(intent)
         val body = object : LinearLayout(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val width = MeasureSpec.getSize(widthMeasureSpec).coerceAtMost(dp(560))
@@ -115,8 +121,10 @@ class MainActivity : Activity() {
         unlockPc = actionButton("Unlock PC", primary = true) { requestUnlock() }
         statusPanel.addView(unlockPc, rowParameters(14))
         stopBluetooth = actionButton("Stop Bluetooth") {
+            pairingPreferences().edit().putBoolean(ALLOW_DESKTOP_REQUESTS, false).apply()
             UnlockApproval.cancel(this)
             stopService(Intent(this, NearbyService::class.java))
+            refreshStatus()
         }
         statusPanel.addView(stopBluetooth, rowParameters(8))
 
@@ -127,6 +135,15 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
         }
         body.addActions(choosePeer, bluetooth)
+        desktopRequests = Switch(this).apply {
+            text = "Allow requests from Windows"
+            textSize = 15f
+            setTextColor(getColor(R.color.text))
+            minimumHeight = dp(48)
+            setOnClickListener { setDesktopRequests(isChecked) }
+        }
+        body.addView(desktopRequests, rowParameters(12))
+        desktopRequestHint = body.addText("Get a notification when you choose NearKey on Windows.", 14, muted = true)
         body.addView(View(this).apply { setBackgroundColor(getColor(R.color.border)) },
             rowParameters(23).apply { height = dp(1) })
 
@@ -168,6 +185,8 @@ class MainActivity : Activity() {
         biometricStatus = getSystemService(BiometricManager::class.java)
             ?.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             ?: BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE
+        reviewFromNotification()
+        startDesktopListener()
         refreshStatus()
         refreshKey()
     }
@@ -184,9 +203,42 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        readReviewIntent(intent)
+        reviewFromNotification()
+        refreshStatus()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && pendingReviewToken != null) {
+            reviewFromNotification()
+            refreshStatus()
+        }
+    }
+
+    private fun readReviewIntent(intent: Intent?) {
+        if (intent?.action == REVIEW_ACTION) {
+            pendingReviewToken = intent.getStringExtra(APPROVAL_TOKEN)
+            intent.removeExtra(APPROVAL_TOKEN)
+        }
+    }
+
+    private fun reviewFromNotification() {
+        val token = pendingReviewToken ?: return
+        if (!foreground || !phoneCanSign(this)) return
+        pendingReviewToken = null
+        if (!UnlockApproval.reviewDesktop(this, token)) {
+            Toast.makeText(this, "This Windows request is no longer available.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun refreshStatus() {
         val running = ServiceStatus.active
         val attempt = UnlockApproval.current()
+        val awaitingTap = UnlockApproval.pending()?.let { it.fromDesktop && !it.reviewed } == true
         val nonce = attempt?.nonce
         val selected = pairingPreferences().getString(PAIRED_ADDRESS, null)
         windowsPeer.text = if (hasBluetoothPermissions()) {
@@ -203,14 +255,16 @@ class MainActivity : Activity() {
         statusTitle.text = when {
             attempt?.proof != null -> "Sending approval"
             nonce != null -> "Approve on this phone"
+            awaitingTap -> "Windows request received"
             attempt != null -> "Waiting for Windows"
             selected == null -> "Connect your PC"
             else -> "Windows unlock"
         }
-        statusDot.setColor(getColor(if (attempt != null) R.color.active else R.color.secondary_text))
+        statusDot.setColor(getColor(if (attempt != null || awaitingTap) R.color.active else R.color.secondary_text))
         status.text = UnlockApproval.feedback ?: when {
             attempt?.proof != null -> "Keep this screen open while the PC receives your approval."
             nonce != null -> "Use Android biometrics to approve this request."
+            awaitingTap -> "Open the NearKey notification to review this request."
             attempt != null -> "Keep this screen open with Windows awake and locked, or running a connection test."
             ServiceStatus.message != "NearKey is stopped." && ServiceStatus.message != "Bluetooth is ready." ->
                 ServiceStatus.message
@@ -218,14 +272,22 @@ class MainActivity : Activity() {
             else -> "Tap to approve one unlock for your paired computer."
         }
         unlockPc.text = when {
-            attempt != null -> "Cancel"
+            attempt != null || awaitingTap -> "Cancel"
             biometricStatus == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> "Set up biometrics"
             else -> "Unlock PC"
         }
-        unlockPc.isEnabled = attempt != null || displayedKey != null ||
+        unlockPc.isEnabled = attempt != null || awaitingTap || displayedKey != null ||
             biometricStatus == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
         stopBluetooth.visibility = if (running && attempt == null) View.VISIBLE else View.GONE
-        choosePeer.isEnabled = attempt == null
+        choosePeer.isEnabled = attempt == null && !awaitingTap
+        val requestsEnabled = desktopRequestsEnabled()
+        desktopRequests.isChecked = requestsEnabled
+        desktopRequests.isEnabled = requestsEnabled || (selected != null && displayedKey != null)
+        desktopRequestHint.text = when {
+            requestsEnabled && !desktopNotificationsAvailable() -> "Allow NearKey notifications in Android Settings."
+            requestsEnabled && running -> "Listening for your paired Windows computer."
+            else -> "Get a notification when you choose NearKey on Windows."
+        }
         copyKey.isEnabled = displayedKey != null
         exportKey.isEnabled = displayedKey != null
         if (promptAttempt != null && promptAttempt !== attempt) cancelPrompt()
@@ -257,6 +319,7 @@ class MainActivity : Activity() {
                 keyLoading = false
                 displayedKey = result.getOrNull()
                 publicKey.text = displayedKey ?: "Android Keystore could not open the key. Close and reopen NearKey to retry."
+                startDesktopListener()
                 refreshStatus()
             }
         }, "NearKey enrollment").start()
@@ -293,8 +356,9 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Choose your Windows computer")
             .setSingleChoiceItems(labels, initial) { dialog, index ->
-                if (selected != peers[index].second && ServiceStatus.active) {
-                    stopService(Intent(this, NearbyService::class.java))
+                if (selected != peers[index].second) {
+                    pairingPreferences().edit().putBoolean(ALLOW_DESKTOP_REQUESTS, false).apply()
+                    if (ServiceStatus.active) stopService(Intent(this, NearbyService::class.java))
                 }
                 pairingPreferences().edit().putString(PAIRED_ADDRESS, peers[index].second).apply()
                 dialog.dismiss()
@@ -306,7 +370,7 @@ class MainActivity : Activity() {
     }
 
     private fun requestUnlock() {
-        if (UnlockApproval.current() != null) {
+        if (UnlockApproval.pending() != null) {
             UnlockApproval.cancel(this, "Approval canceled.")
             cancelPrompt()
             return
@@ -357,7 +421,8 @@ class MainActivity : Activity() {
         promptCancellation = cancellation
         val prompt = BiometricPrompt.Builder(this)
             .setTitle("Unlock PC")
-            .setSubtitle("Approve one unlock for your paired computer")
+            .setSubtitle(attempt.computerName?.let { "Approve one unlock for $it" }
+                ?: "Approve one unlock for your paired computer")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .setConfirmationRequired(true)
             .setNegativeButton("Cancel", mainExecutor) { _, _ ->
@@ -372,7 +437,9 @@ class MainActivity : Activity() {
                     UnlockApproval.finish(this@MainActivity, attempt, "Android could not verify the biometric approval.")
                     return
                 }
-                val proof = runCatching { ProofKey.finishSignature(this@MainActivity, signingOperation, nonce) }.getOrNull()
+                val proof = runCatching {
+                    ProofKey.finishSignature(this@MainActivity, signingOperation, nonce, attempt.fromDesktop)
+                }.getOrNull()
                 if (proof == null || !UnlockApproval.approve(this@MainActivity, attempt, proof)) {
                     UnlockApproval.finish(this@MainActivity, attempt, "Approval expired. Try again.")
                 }
@@ -393,6 +460,42 @@ class MainActivity : Activity() {
         promptCancellation = null
     }
 
+    private fun setDesktopRequests(enabled: Boolean) {
+        if (enabled && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            desktopRequests.isChecked = false
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), PERMISSION_DESKTOP)
+            return
+        }
+        if (enabled && !desktopNotificationsAvailable()) {
+            desktopRequests.isChecked = false
+            runCatching {
+                startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, DESKTOP_APPROVAL_CHANNEL))
+            }.onFailure {
+                Toast.makeText(this, "Allow NearKey notifications in Android Settings.", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        pairingPreferences().edit().putBoolean(ALLOW_DESKTOP_REQUESTS, enabled).apply()
+        if (!enabled) {
+            UnlockApproval.pending()?.takeIf { it.fromDesktop }?.let {
+                UnlockApproval.finish(this, it, "Windows requests are off.")
+            }
+        }
+        UnlockApproval.notifyStatus(this)
+        startDesktopListener()
+        refreshStatus()
+    }
+
+    private fun startDesktopListener() {
+        if (!foreground || ServiceStatus.active || displayedKey == null || !desktopRequestsEnabled() ||
+            !desktopNotificationsAvailable() || !hasBluetoothPermissions() ||
+            pairingPreferences().getString(PAIRED_ADDRESS, null) == null) return
+        runCatching { startForegroundService(Intent(this, NearbyService::class.java)) }
+            .onFailure { Toast.makeText(this, "Bluetooth could not start. Try again.", Toast.LENGTH_SHORT).show() }
+    }
+
     private fun requestNotificationsOnce() {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
             !pairingPreferences().getBoolean("notification_prompted", false)
@@ -405,6 +508,13 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == PERMISSION_PICKER && hasBluetoothPermissions()) showPeerPicker()
+        if (requestCode == PERMISSION_DESKTOP) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                setDesktopRequests(true)
+            } else {
+                Toast.makeText(this, "Allow NearKey notifications in Android Settings to receive requests.", Toast.LENGTH_LONG).show()
+            }
+        }
         refreshStatus()
     }
 
@@ -511,5 +621,6 @@ class MainActivity : Activity() {
         private const val PERMISSION_PICKER = 1
         private const val PERMISSION_NOTIFICATION = 2
         private const val SAVE_KEY = 3
+        private const val PERMISSION_DESKTOP = 4
     }
 }

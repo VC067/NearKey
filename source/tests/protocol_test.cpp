@@ -49,6 +49,14 @@ constexpr PublicKey other_key = FromHex(
     "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
     "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
 
+// OpenSSL test vectors use the same public key and nonce for both purposes.
+constexpr Signature phone_signature = FromHex(
+    "105c18fb0178ee6e821c8ebcaed3f136e60607775301984e135db4d839b5cd2c"
+    "1e54b1a905fe632e694851b3c9948d79b970eaa576d1087823cd29c5c6306fdb");
+constexpr Signature fingerprint_signature = FromHex(
+    "c1bc83c62579921b7a6f7ad58b36524aa26e473c58d7fdab6f8c3bf24459eff0"
+    "1f0f686cbea29a9ccff5d8cf89c864566d0845dc54197d42646405835f6e2eee");
+
 }  // namespace
 
 int main() {
@@ -57,11 +65,24 @@ int main() {
     Check(!ValidPublicKey(PublicKey{}), "Zero coordinates are not a valid public key");
     Check(VerifySignature(public_key, nonce, signature), "Fixture signature should verify");
     Check(!VerifySignature(other_key, nonce, signature), "A signature from the unpinned key must fail");
+    Check(VerifySignature(other_key, nonce, phone_signature, ProofPurpose::PhoneInitiated),
+          "Phone-initiated proof should verify in its own purpose");
+    Check(VerifySignature(other_key, nonce, fingerprint_signature, ProofPurpose::DesktopInitiated),
+          "Desktop fingerprint proof should verify in its own purpose");
+    Check(!VerifySignature(other_key, nonce, phone_signature, ProofPurpose::DesktopInitiated),
+          "Phone-initiated proof must fail in the desktop fingerprint flow");
+    Check(!VerifySignature(other_key, nonce, fingerprint_signature, ProofPurpose::PhoneInitiated),
+          "Desktop fingerprint proof must fail in the phone-initiated flow");
+    Check(!VerifySignature(public_key, nonce, fingerprint_signature, ProofPurpose::DesktopInitiated),
+          "Desktop fingerprint proof must match the enrolled phone key");
 
     auto different_nonce = nonce;
     different_nonce.back() ^= 1;
     Check(!VerifySignature(public_key, different_nonce, signature),
           "A signature for a previous challenge must fail against a different nonce");
+    Check(!VerifySignature(other_key, different_nonce, fingerprint_signature,
+                           ProofPurpose::DesktopInitiated),
+          "A desktop fingerprint proof must fail against a different nonce");
 
     auto malformed_signature = signature;
     malformed_signature.front() ^= 1;

@@ -1,43 +1,40 @@
-NearKey v0.1.2 — connect once, then approve on your phone
+NearKey v0.1.3 — approve Windows unlock with your phone
 
-You need Windows 11 x64 with Bluetooth LE and a local account with a
-password, plus Android 15+ with an enrolled strong biometric.
+You need Windows 11 x64 with Bluetooth LE and a password-backed local
+account, plus Android 15+ with an enrolled strong biometric.
 
 INSTALL AND CONNECT
-1. If you installed an earlier NearKey build, uninstall both NearKey
-   apps first. The Android test certificate and phone key changed.
-2. Open NearKey.exe and select Enable Windows unlock. Approve the
-   Windows administrator prompt. Install the Android APK, then pair
-   your phone and PC in Bluetooth settings.
-3. On the phone, open NearKey, tap Choose computer, and select the PC.
-   Allow Nearby devices and copy the phone public key.
-4. On the already signed-in PC, open NearKey Settings. Paste the phone
-   key, enter the local account password, check the experimental
-   unlock box, and select Connect phone.
-5. Keep Windows settings open. On the phone, tap Unlock PC and approve
-   with your fingerprint or other supported strong biometric. Wait
-   for Connected on the PC. If needed, use Test connection to retry.
+1. Remove earlier NearKey prereleases on both devices. On Windows use
+   Remove NearKey in the launcher or Installed apps. The Android test
+   signing certificate changed. You can keep the OS Bluetooth pairing.
+2. Open NearKey.exe, select Enable Windows unlock, and approve the
+   administrator prompt. Install the Android APK and pair the two
+   devices in Bluetooth settings if needed.
+3. Open NearKey on Android, tap Choose computer, select the PC, and
+   copy the phone public key. Allow Nearby devices when asked.
+4. On the signed-in PC, open NearKey Settings. Paste the key, enter
+   the local account password, check the experimental unlock box, and
+   select Connect phone.
+5. With Windows settings open, tap Unlock PC on Android and approve
+   with biometrics. Wait for Connected on Windows. Use Test connection
+   to retry if needed.
 
-FIRST LOCK AND WAKE TEST
-Press Win + L, then Space to show the Windows sign-in screen. On the
-phone, tap Unlock PC and approve. If Windows shows a NearKey sign-in
-button, click it while the phone app is still open. Then put the PC
-to sleep, wake it normally, bring up sign-in, and repeat the same
-phone action. The phone's ordinary lock screen is separate.
+TEST WIN + L, THEN SLEEP
+1. On Android, enable Allow requests from Windows and allow
+   notifications.
+2. Press Win + L, then Space to bring up Windows sign-in. Open Sign-in
+   options, choose Use phone fingerprint, and select Send request to phone.
+3. Tap the NearKey notification. Unlock Android first if asked, then
+   approve with biometrics. Keep NearKey visible on the phone until
+   Windows signs in. Select the Windows sign-in arrow if shown.
+4. Test with the phone out of range and with the prompt canceled. Your
+   standard PIN or password stays available. Finally, repeat after sleep.
 
-TROUBLESHOOTING
-If Connect never shows Connected, use Test connection and note the
-messages on both devices. If Windows says no nearby phone answered,
-stay beside the PC and check both pairings and Bluetooth settings.
-For first testing, try -70 dBm if the default is too strict.
-If connection works but unlock fails, test Win + L before retesting
-sleep. Note if the phone showed Approval sent and if NearKey
-appeared in Windows Sign-in options.
+If the notification is missing, check Android's notification shade,
+permissions and selected PC. Open the Android app to restart background
+requests if needed. Use Unlock PC in the app as an alternative.
+This prerelease still needs Windows and Android hardware verification.
 
-Your Windows PIN or password remains available. NearKey approves an
-existing local Windows session. Windows installation, phone
-biometrics, and sleep-to-unlock require a real-device test.
-
-source/docs/setup.md         More detail and troubleshooting
-source/docs/verification.md  Automated and real-device tests
+source/docs/setup.md         Detailed setup and troubleshooting
+source/docs/verification.md  Automated and physical tests
 source/docs/build.md         Build instructions

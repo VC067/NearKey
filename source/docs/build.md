@@ -11,7 +11,7 @@ ctest --test-dir build/windows -C Release --output-on-failure
 $payload = Join-Path $PWD 'stage'
 cmake --install build/windows --config Release --prefix "$payload"
 New-Item -ItemType Directory -Force dist | Out-Null
-$output = Join-Path $PWD 'dist\NearKey-Setup-x64-0.1.2.exe'
+$output = Join-Path $PWD 'dist\NearKey-Setup-x64-0.1.3.exe'
 makensis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$output" installer/NearKey.nsi
 ```
 

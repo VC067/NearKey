@@ -9,6 +9,24 @@
 | Cross-build and package inspection | Source compiles for the target, package contains the expected files, and package size |
 | Physical Windows PC and Android phone | LogonUI behavior, actual BLE traffic, phone state enforcement, proximity accuracy, latency and resource use |
 
+## v0.1.3 Windows-initiated requests
+
+Three Linux test suites exercise simulated RSSI, one-shot Windows grants and desktop request lifetimes. The request tests cover duplicate clicks, rate limiting, session changes, cancellation and expiry. The signature fixtures cover both proof modes, cross-mode rejection, a different challenge and the wrong key. OpenSSL independently verified the fixtures. This does not exercise Windows CNG or Android Keystore at runtime.
+
+The Windows x64 cross-build and NSIS launcher build passed. The 282,352-byte launcher opens without elevation and contains the matching x64 provider, service and settings binaries. The 647,668-byte Android APK was compiled with Kotlin 2.0.21, packaged for API 35 and verified with APK Signature Scheme v3. The APK requests no Internet permission.
+
+Run these additional physical scenarios with matching v0.1.3 builds on both devices.
+
+| Scenario | Observe |
+| --- | --- |
+| Phone locked when the PC sends a request | A private notification appears on the phone. Tapping it and passing Android's device unlock allows the biometric approval. Test with the phone already unlocked as well. |
+| Opt out or block notifications | The PC-initiated flow produces no approval. Confirm **Unlock PC** in the app and standard Windows sign-in still work. |
+| Tap repeatedly, dismiss the notification, cancel biometrics, or switch to PIN at Windows sign-in | Only one request runs at a time. An unanswered notification expires. A dismissed or canceled prompt creates no grant, and the PC does not switch back to phone sign-in if the user left its tile while waiting. |
+| Several nearby phones are bonded to the same PC | Only the phone with the enrolled key receives the request. Keep the other phone nearer the PC for one trial. |
+| Wake from sleep and request again | Only a fresh request can sign in. Check whether the Windows sign-in arrow is needed. |
+
+Record separate timings from the PC request to the phone notification and from biometric acceptance to the visible Windows desktop. Real-device latency, memory, battery use and radio behavior remain unverified.
+
 ## v0.1.2 phone biometric approval
 
 The Windows x64 cross-build passed. All three executables extracted from the 262,332-byte installer matched the staged Windows binaries. The 639,476-byte Android 0.1.2 APK compiled for Android 15 and passed APK v3 signature verification. The simulated proximity and single-use Windows grant suites both passed. A host test independently checked 32 valid and 32 truncated DER signatures against the Android wire encoder.

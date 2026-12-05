@@ -1,8 +1,8 @@
 # NearKey
 
-NearKey lets an enrolled Android phone approve sign-in to an already signed-in but locked Windows desktop over Bluetooth. Wake the PC, open the Windows sign-in screen, tap **Unlock PC** on the phone, and approve with biometrics.
+NearKey lets your Android phone approve an unlock for your Windows PC over Bluetooth. On the Windows sign-in screen, select **Use phone fingerprint**. Tap the request on your phone and approve with its built-in biometric prompt.
 
-**v0.1.2 is a test build.** The desktop setup now verifies a live connection and shows the result. Bluetooth pairing, biometric approval, and sleep-to-unlock still need a test on your PC and phone.
+**v0.1.3 is a prerelease for testing.** The Windows sign-in flow, Bluetooth and biometric approval still need end-to-end testing on physical devices.
 
 ## Requirements
 
@@ -12,13 +12,12 @@ NearKey lets an enrolled Android phone approve sign-in to an already signed-in b
 
 ## Downloads
 
-| Platform | v0.1.2 download |
+| Platform | v0.1.3 download |
 | --- | --- |
-| Windows 11 x64 | [NearKey.exe](https://github.com/VC067/NearKey/releases/download/v0.1.2/NearKey.exe) |
-| Windows 11 x64 · classic setup | [NearKey-Setup-x64-0.1.2.exe](https://github.com/VC067/NearKey/releases/download/v0.1.2/NearKey-Setup-x64-0.1.2.exe) |
-| Android 15+ | [NearKey-android-0.1.2.apk](https://github.com/VC067/NearKey/releases/download/v0.1.2/NearKey-android-0.1.2.apk) |
+| Windows 11 x64 | [NearKey.exe](https://github.com/VC067/NearKey/releases/download/v0.1.3/NearKey.exe) |
+| Android 15+ | [NearKey-android-0.1.3.apk](https://github.com/VC067/NearKey/releases/download/v0.1.3/NearKey-android-0.1.3.apk) |
 
-If you installed v0.1.1, uninstall both older apps before installing v0.1.2. The Android test signing certificate changed, so enroll the new phone key.
+Upgrading from an earlier prerelease? Remove NearKey on Windows using the launcher or **Installed apps**. Uninstall the old Android app before installing this APK, then re-enroll the phone. The Android test signing certificate changed.
 
 [START-HERE.txt](START-HERE.txt) · [Installer checksums](SHA256SUMS.txt)
 
@@ -28,7 +27,7 @@ If you installed v0.1.1, uninstall both older apps before installing v0.1.2. The
 2. Open NearKey on Android and use **Choose computer** to select the paired PC.
 3. In **NearKey Settings** on Windows, paste the phone's public key, enter the local Windows account password, and select **Connect phone**.
 4. While Windows is still signed in, tap **Unlock PC** on the phone and approve. Wait for **Connected** in Windows settings.
-5. Test **Win + L** first. Open the Windows sign-in screen, tap **Unlock PC** again, and approve. Repeat the same steps after sleep. If Windows presents a **NearKey** sign-in button after approval, select it.
+5. On Android, enable **Allow requests from Windows** and allow notifications. Press **Win + L** on the PC, open **Sign-in options**, and choose **Use phone fingerprint**. Select **Send request to phone**, tap the Android notification, and approve. Test sleep and wake after this works.
 
 Windows can still accept your normal PIN or password. NearKey keeps the enrolled password encrypted on the PC and uses the built-in Windows sign-in pipeline. Each phone approval uses a fresh challenge and is valid for a single sign-in. Bluetooth signal strength offers an approximate proximity estimate.
 

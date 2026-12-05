@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <cwchar>
 #include <new>
@@ -26,8 +27,13 @@ constexpr DWORD kProbeTimeoutMs = 120;
 constexpr UINT kProbeChanged = WM_APP + 1;
 constexpr wchar_t kWindowClass[] = L"NearKey.Provider.Monitor";
 constexpr size_t kSidCapacity = sizeof(nearkey::Request::sid) / sizeof(wchar_t);
+constexpr wchar_t kSignInFailed[] = L"Use your Windows PIN or password to sign in.";
 
-enum Field : DWORD { Logo, Label, Status, Submit, FieldCount };
+using nearkey::Code;
+using nearkey::GrantSource;
+using Clock = std::chrono::steady_clock;
+
+enum Field : DWORD { Logo, Label, Status, Send, Submit, FieldCount };
 
 struct FieldInfo {
     CREDENTIAL_PROVIDER_FIELD_TYPE type;
@@ -36,11 +42,38 @@ struct FieldInfo {
 };
 
 const FieldInfo kFields[]{
-    {CPFT_TILE_IMAGE, L"NearKey", CPFG_CREDENTIAL_PROVIDER_LOGO},
-    {CPFT_SMALL_TEXT, L"NearKey", CPFG_CREDENTIAL_PROVIDER_LABEL},
-    {CPFT_LARGE_TEXT, L"Phone approved. Sign in with NearKey", GUID{}},
+    {CPFT_TILE_IMAGE, L"Use phone fingerprint", CPFG_CREDENTIAL_PROVIDER_LOGO},
+    {CPFT_SMALL_TEXT, L"Use phone fingerprint", CPFG_CREDENTIAL_PROVIDER_LABEL},
+    {CPFT_LARGE_TEXT, L"Phone approval status", GUID{}},
+    {CPFT_COMMAND_LINK, L"Send request to phone", GUID{}},
     {CPFT_SUBMIT_BUTTON, L"Unlock", GUID{}},
 };
+
+struct PhoneStatus {
+    Code code{};
+    GrantSource source{};
+    bool operator==(const PhoneStatus&) const noexcept = default;
+};
+
+struct ProbeState {
+    PhoneStatus phone;
+    wchar_t sid[kSidCapacity]{};
+    Clock::time_point sampled_at{};
+};
+
+bool IsEligible(PhoneStatus status) noexcept {
+    switch (status.code) {
+        case Code::ReadyForRequest:
+        case Code::WaitingForPhone:
+        case Code::Approving:
+        case Code::PhoneNotSeen:
+            return status.source == GrantSource::None;
+        case Code::Ok:
+            return status.source == GrantSource::Phone || status.source == GrantSource::Desktop;
+        default:
+            return false;
+    }
+}
 
 HMODULE module_handle = nullptr;
 std::atomic<long> object_count{0};
@@ -210,10 +243,13 @@ HRESULT CreateTileImage(HBITMAP* output) noexcept {
 
 class Credential final : public ICredentialProviderCredential2 {
 public:
-    Credential(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD session, PCWSTR sid) noexcept
-        : scenario_(scenario), session_(session) {
+    Credential(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD session, PCWSTR sid,
+               PhoneStatus phone) noexcept
+        : scenario_(scenario), session_(session), phone_(phone) {
         wcscpy_s(sid_, sid);
     }
+
+    ~Credential() { UnAdvise(); }
 
     IFACEMETHODIMP QueryInterface(REFIID iid, void** object) override {
         if (!object) return E_POINTER;
@@ -234,28 +270,67 @@ public:
         return count;
     }
 
-    IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents*) override { return S_OK; }
-    IFACEMETHODIMP UnAdvise() override { return S_OK; }
+    IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents* events) override {
+        if (events) events->AddRef();
+        UnAdvise();
+        events_ = events;
+        return S_OK;
+    }
+    IFACEMETHODIMP UnAdvise() override {
+        if (events_) {
+            auto* events = events_;
+            events_ = nullptr;
+            events->Release();
+        }
+        return S_OK;
+    }
     IFACEMETHODIMP SetSelected(BOOL* auto_submit) override {
         if (!auto_submit) return E_POINTER;
         *auto_submit = FALSE;
         return S_OK;
     }
-    IFACEMETHODIMP SetDeselected() override { return S_OK; }
+    IFACEMETHODIMP SetDeselected() override {
+        // Re-enumeration for a fresh grant can deselect the tile. Preserve
+        // that grant, but abandon intent if the user leaves while waiting.
+        if (phone_.source != GrantSource::Desktop) desktop_requested_ = false;
+        return S_OK;
+    }
+
+    bool CanSubmit(PhoneStatus phone) const noexcept {
+        return !attempted_ && phone == phone_ && phone.code == Code::Ok &&
+            (phone.source == GrantSource::Phone ||
+             (phone.source == GrantSource::Desktop && desktop_requested_));
+    }
+
+    bool CanUseObservation(Clock::time_point sampled_at) const noexcept {
+        return sampled_at >= request_accepted_at_;
+    }
+
+    void UpdateStatus(PhoneStatus phone) noexcept {
+        if (phone == phone_) return;
+        phone_ = phone;
+        if (phone.code == Code::ReadyForRequest || phone.code == Code::PhoneNotSeen) {
+            desktop_requested_ = false;
+        }
+        if (!attempted_) feedback_ = nullptr;
+        UpdateFields();
+    }
 
     IFACEMETHODIMP GetFieldState(DWORD field, CREDENTIAL_PROVIDER_FIELD_STATE* state,
                                 CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* interactive) override {
         if (!state || !interactive) return E_POINTER;
         if (field >= FieldCount) return E_INVALIDARG;
-        *state = (field == Logo || field == Label) ? CPFS_DISPLAY_IN_BOTH :
-                                                    CPFS_DISPLAY_IN_SELECTED_TILE;
+        *state = FieldState(field);
         *interactive = CPFIS_NONE;
         return S_OK;
     }
 
     IFACEMETHODIMP GetStringValue(DWORD field, PWSTR* text) override {
-        if (field != Label && field != Status) return E_INVALIDARG;
-        return CopyText(kFields[field].text, text);
+        if (field == Status) return CopyText(StatusText(), text);
+        if (field == Label || field == Send || field == Submit) {
+            return CopyText(kFields[field].text, text);
+        }
+        return E_INVALIDARG;
     }
 
     IFACEMETHODIMP GetBitmapValue(DWORD field, HBITMAP* bitmap) override {
@@ -275,7 +350,31 @@ public:
     IFACEMETHODIMP SetStringValue(DWORD, PCWSTR) override { return E_NOTIMPL; }
     IFACEMETHODIMP SetCheckboxValue(DWORD, BOOL) override { return E_NOTIMPL; }
     IFACEMETHODIMP SetComboBoxSelectedValue(DWORD, DWORD) override { return E_NOTIMPL; }
-    IFACEMETHODIMP CommandLinkClicked(DWORD) override { return E_NOTIMPL; }
+    IFACEMETHODIMP CommandLinkClicked(DWORD field) override {
+        if (field != Send) return E_INVALIDARG;
+        if (!CanRequest() || !IsLockedLocalSession(session_)) return S_OK;
+
+        nearkey::Request request{};
+        request.command = nearkey::Command::RequestPhone;
+        request.session_id = session_;
+        wcscpy_s(request.sid, sid_);
+        nearkey::Response response{};
+        nearkey::WipeOnExit wipe{response};
+        if (!nearkey::CallPipe(nearkey::kProviderPipe, request, response, kProbeTimeoutMs) ||
+            BoundedText(response.sid) != sid_) {
+            ShowFeedback(L"Could not send the request. Try again.");
+            return S_OK;
+        }
+
+        if (response.code == Code::WaitingForPhone || response.code == Code::Approving) {
+            request_accepted_at_ = Clock::now();
+            desktop_requested_ = true;
+            UpdateStatus({response.code, GrantSource::None});
+        } else if (response.code == Code::PhoneNotSeen) {
+            UpdateStatus({response.code, GrantSource::None});
+        }
+        return S_OK;
+    }
 
     IFACEMETHODIMP GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* result,
                                     CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* output,
@@ -285,34 +384,45 @@ public:
         *output = {};
         *status = nullptr;
         *icon = CPSI_NONE;
-        if (attempted_ || !IsLockedLocalSession(session_)) return S_OK;
+        if (!CanSubmit(phone_) || !IsLockedLocalSession(session_)) return S_OK;
 
         nearkey::Request request{};
         request.command = nearkey::Command::Consume;
         request.session_id = session_;
+        request.grant_source = phone_.source;
         wcscpy_s(request.sid, sid_);
         nearkey::Response response{};
         nearkey::WipeOnExit wipe{response};
         if (!nearkey::CallPipe(nearkey::kProviderPipe, request, response, kProbeTimeoutMs) ||
-            response.code != nearkey::Code::Ok) {
+            response.code != Code::Ok || response.grant_source != request.grant_source) {
+            UpdateStatus({Code::PhoneNotSeen, GrantSource::None});
+            ShowFeedback(L"Phone approval expired. Send another request.");
             return S_OK;
         }
         attempted_ = true;
         const auto account = BoundedText(response.account);
         const auto password = BoundedText(response.password);
-        if (BoundedText(response.sid) != sid_ || account.empty() || password.empty()) return S_OK;
+        if (BoundedText(response.sid) != sid_ || account.empty() || password.empty()) {
+            ShowFeedback(kSignInFailed);
+            return S_OK;
+        }
 
         wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1]{};
         DWORD computer_chars = ARRAYSIZE(computer);
         if (!GetComputerNameW(computer, &computer_chars) ||
             !IsLockedLocalSession(session_, response.account, computer)) {
+            ShowFeedback(kSignInFailed);
             return S_OK;
         }
 
         const HRESULT hr = PackPassword(scenario_, {computer, computer_chars}, account,
                                         response.password, static_cast<DWORD>(password.size() + 1),
                                         *output);
-        if (SUCCEEDED(hr)) *result = CPGSR_RETURN_CREDENTIAL_FINISHED;
+        if (SUCCEEDED(hr)) {
+            *result = CPGSR_RETURN_CREDENTIAL_FINISHED;
+        } else {
+            ShowFeedback(kSignInFailed);
+        }
         return S_OK;
     }
 
@@ -323,17 +433,69 @@ public:
         *icon = CPSI_NONE;
         if (status == 0) return S_OK;
         *icon = CPSI_ERROR;
-        return CopyText(L"NearKey sign-in failed. Use your Windows sign-in method.", text);
+        ShowFeedback(kSignInFailed);
+        return CopyText(kSignInFailed, text);
     }
 
     IFACEMETHODIMP GetUserSid(PWSTR* sid) override { return CopyText(sid_, sid); }
 
 private:
+    bool CanRequest() const noexcept {
+        return !attempted_ && (phone_.code == Code::ReadyForRequest || phone_.code == Code::PhoneNotSeen);
+    }
+
+    CREDENTIAL_PROVIDER_FIELD_STATE FieldState(DWORD field) const noexcept {
+        if (field == Logo || field == Label) return CPFS_DISPLAY_IN_BOTH;
+        if ((field == Send && !CanRequest()) || (field == Submit && !CanSubmit(phone_))) {
+            return CPFS_HIDDEN;
+        }
+        return CPFS_DISPLAY_IN_SELECTED_TILE;
+    }
+
+    PCWSTR StatusText() const noexcept {
+        if (feedback_) return feedback_;
+        if (attempted_) return kSignInFailed;
+        switch (phone_.code) {
+            case Code::ReadyForRequest: return L"Approve sign-in on your paired Android phone.";
+            case Code::WaitingForPhone: return L"Looking for your phone...";
+            case Code::Approving: return L"Approve the NearKey request on your phone.";
+            case Code::PhoneNotSeen: return L"No approval received. Send another request.";
+            case Code::Ok:
+                return CanSubmit(phone_) ? L"Phone approved." : L"Request ended. Try again shortly.";
+            default: return kSignInFailed;
+        }
+    }
+
+    void ShowFeedback(PCWSTR text) noexcept {
+        feedback_ = text;
+        UpdateFields();
+    }
+
+    void UpdateFields() noexcept {
+        if (!events_) return;
+        auto* events = events_;
+        events->AddRef();
+        ICredentialProviderCredentialEvents2* batch = nullptr;
+        events->QueryInterface(IID_PPV_ARGS(&batch));
+        const bool batching = batch && SUCCEEDED(batch->BeginFieldUpdates());
+        events->SetFieldString(this, Status, StatusText());
+        events->SetFieldState(this, Send, FieldState(Send));
+        events->SetFieldState(this, Submit, FieldState(Submit));
+        if (batching) batch->EndFieldUpdates();
+        if (batch) batch->Release();
+        events->Release();
+    }
+
     ModuleReference module_;
     std::atomic<ULONG> references_{1};
     CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario_;
     DWORD session_;
     wchar_t sid_[kSidCapacity]{};
+    PhoneStatus phone_;
+    ICredentialProviderCredentialEvents* events_ = nullptr;
+    PCWSTR feedback_ = nullptr;
+    Clock::time_point request_accepted_at_{};
+    bool desktop_requested_ = false;
     bool attempted_ = false;
 };
 
@@ -391,7 +553,7 @@ public:
     IFACEMETHODIMP UnAdvise() override {
         StopMonitor();
         ClearTile();
-        notified_sid_[0] = L'\0';
+        notified_ = {};
         if (events_) {
             auto* events = events_;
             events_ = nullptr;
@@ -428,21 +590,22 @@ public:
         *count = 0;
         *default_index = CREDENTIAL_PROVIDER_NO_DEFAULT;
         *auto_submit = FALSE;
-        wchar_t sid[kSidCapacity]{};
-        ReadReadySid(sid);
-        if (sid[0] == L'\0' || !IsLockedLocalSession(session_) || !ContainsUser(sid)) {
+        const auto state = ReadProbe();
+        if (!state.sid[0] || !IsLockedLocalSession(session_) || !ContainsUser(state.sid)) {
             ClearTile();
             return S_OK;
         }
-        if (wcscmp(sid, tile_sid_) != 0) ClearTile();
+        if (wcscmp(state.sid, tile_sid_) != 0) ClearTile();
         if (!tile_) {
-            tile_ = new (std::nothrow) Credential(scenario_, session_, sid);
+            tile_ = new (std::nothrow) Credential(scenario_, session_, state.sid, state.phone);
             if (!tile_) return S_OK;
-            wcscpy_s(tile_sid_, sid);
+            wcscpy_s(tile_sid_, state.sid);
         }
         *count = 1;
-        *default_index = 0;
-        *auto_submit = TRUE;
+        if (tile_->CanSubmit(state.phone)) {
+            *default_index = 0;
+            *auto_submit = TRUE;
+        }
         return S_OK;
     }
 
@@ -533,20 +696,41 @@ private:
             ReleaseSRWLockExclusive(&window_class_lock);
             has_window_class_ = false;
         }
-        ready_sid_[0] = L'\0';
+        probe_ = {};
+        recheck_ = false;
     }
 
-    void ReadReadySid(wchar_t (&sid)[kSidCapacity]) noexcept {
-        AcquireSRWLockShared(&ready_lock_);
-        wcscpy_s(sid, ready_sid_);
-        ReleaseSRWLockShared(&ready_lock_);
+    ProbeState ReadProbe() noexcept {
+        AcquireSRWLockShared(&probe_lock_);
+        const auto state = probe_;
+        ReleaseSRWLockShared(&probe_lock_);
+        return state;
     }
 
     void Notify() noexcept {
-        wchar_t sid[kSidCapacity]{};
-        ReadReadySid(sid);
-        if (!events_ || wcscmp(sid, notified_sid_) == 0) return;
-        wcscpy_s(notified_sid_, sid);
+        const auto state = ReadProbe();
+        const bool user_changed = wcscmp(state.sid, notified_.sid) != 0;
+        if (!events_) return;
+
+        bool auto_submit = state.phone.code == Code::Ok && state.phone.source == GrantSource::Phone;
+        const bool same_tile = tile_ && wcscmp(state.sid, tile_sid_) == 0;
+        if (same_tile && !tile_->CanUseObservation(state.sampled_at)) {
+            // An idle reply can be queued before CommandLinkClicked's accepted
+            // response. Wait for a probe that started after the click's reply.
+            recheck_ = true;
+            return;
+        }
+        const bool new_status = user_changed || state.phone != notified_.phone;
+        notified_ = state;
+
+        if (same_tile) {
+            auto* tile = tile_;
+            tile->AddRef();
+            tile->UpdateStatus(state.phone);
+            auto_submit = tile == tile_ && tile->CanSubmit(state.phone);
+            tile->Release();
+        }
+        if (!events_ || (!user_changed && !(new_status && auto_submit))) return;
         auto* events = events_;
         events->AddRef();
         events->CredentialsChanged(context_);
@@ -575,26 +759,31 @@ private:
         nearkey::Request request{};
         request.command = nearkey::Command::Probe;
         request.session_id = self.session_;
+        unsigned failed_probes = 0;
         do {
             nearkey::Response response{};
             nearkey::WipeOnExit wipe{response};
-            std::wstring_view ready;
-            if (WTSGetActiveConsoleSessionId() == request.session_id &&
-                nearkey::CallPipe(nearkey::kProviderPipe, request, response, kProbeTimeoutMs) &&
-                response.code == nearkey::Code::Ok) {
-                ready = BoundedText(response.sid);
-            }
-            AcquireSRWLockExclusive(&self.ready_lock_);
-            const bool changed = ready != self.ready_sid_;
-            if (changed) {
-                if (ready.empty()) {
-                    self.ready_sid_[0] = L'\0';
-                } else {
-                    wcscpy_s(self.ready_sid_, response.sid);
+            ProbeState state{};
+            state.sampled_at = Clock::now();
+            if (WTSGetActiveConsoleSessionId() == request.session_id) {
+                if (nearkey::CallPipe(nearkey::kProviderPipe, request, response, kProbeTimeoutMs)) {
+                    failed_probes = 0;
+                    const PhoneStatus phone{response.code, response.grant_source};
+                    if (IsEligible(phone) && !BoundedText(response.sid).empty()) {
+                        state.phone = phone;
+                        wcscpy_s(state.sid, response.sid);
+                    }
+                } else if (++failed_probes < 3) {
+                    // The single pipe can be busy servicing this tile's click.
+                    continue;
                 }
             }
-            ReleaseSRWLockExclusive(&self.ready_lock_);
-            if (changed) PostMessageW(self.window_, kProbeChanged, 0, 0);
+            AcquireSRWLockExclusive(&self.probe_lock_);
+            const bool changed = state.phone != self.probe_.phone || wcscmp(state.sid, self.probe_.sid) != 0;
+            self.probe_ = state;
+            ReleaseSRWLockExclusive(&self.probe_lock_);
+            const bool recheck = self.recheck_.exchange(false);
+            if (changed || recheck) PostMessageW(self.window_, kProbeChanged, 0, 0);
         } while (WaitForSingleObject(self.stop_, kProbeIntervalMs) == WAIT_TIMEOUT);
         return 0;
     }
@@ -608,14 +797,15 @@ private:
     DWORD session_ = 0;
     Credential* tile_ = nullptr;
     wchar_t tile_sid_[kSidCapacity]{};
-    wchar_t notified_sid_[kSidCapacity]{};
+    ProbeState notified_{};
 
     HWND window_ = nullptr;
     bool has_window_class_ = false;
     HANDLE stop_ = nullptr;
     HANDLE worker_ = nullptr;
-    SRWLOCK ready_lock_ = SRWLOCK_INIT;
-    wchar_t ready_sid_[kSidCapacity]{};
+    SRWLOCK probe_lock_ = SRWLOCK_INIT;
+    ProbeState probe_{};
+    std::atomic<bool> recheck_{false};
 };
 
 class Factory final : public IClassFactory {

@@ -1,6 +1,7 @@
 #include "../ble/ble_client.h"
 #include "../common/handles.h"
 #include "config.h"
+#include "phone_request.h"
 #include "unlock_grant.h"
 #include "pipe_server.h"
 #include "session.h"
@@ -40,6 +41,8 @@ struct SharedState {
     uint64_t epoch = 0;
     bool suspended = false;
     UnlockGrant grant;
+    GrantSource grant_source = GrantSource::None;
+    PhoneRequest phone_request;
     uint64_t test_id = 0;
     Time test_until{};
     Code test_status = Code::Unavailable;
@@ -64,6 +67,7 @@ struct SharedState {
         enrollment.autolock = value.autolock != 0;
         ++revision;
         grant.Revoke();
+        phone_request.Cancel();
         CancelTest();
     }
 };
@@ -160,20 +164,46 @@ void SettingsRequest(const Request& request, Response& response, SharedState& st
     FillSettings(config, response);
 }
 
+Code PhoneStatus(PhoneRequest::Phase phase) noexcept {
+    switch (phase) {
+    case PhoneRequest::Phase::Idle: return Code::ReadyForRequest;
+    case PhoneRequest::Phase::Waiting: return Code::WaitingForPhone;
+    case PhoneRequest::Phase::Approving: return Code::Approving;
+    case PhoneRequest::Phase::Failed: return Code::PhoneNotSeen;
+    }
+    return Code::Unavailable;
+}
+
 void ProviderRequest(const Request& request, Response& response, SharedState& state) noexcept {
-    if (request.command != Command::Probe && request.command != Command::Consume) return;
+    if (request.command != Command::Probe && request.command != Command::Consume &&
+        request.command != Command::RequestPhone) return;
     std::lock_guard guard(state.mutex);
-    if (state.suspended || !state.grant.Available(request.session_id, Clock::now())) return;
+    if (state.suspended || !state.enrollment.sid[0]) return;
     const auto session = QueryLocalSession();
     if (session.status != SessionStatus::Locked || session.id != request.session_id ||
         lstrcmpW(session.sid, state.enrollment.sid) != 0) return;
-    if (request.command == Command::Probe) {
+    if (request.command != Command::Probe &&
+        (!IsTerminated(request.sid) || lstrcmpW(request.sid, session.sid) != 0)) return;
+
+    const auto now = Clock::now();
+    const bool granted = state.grant.Available(session.id, now);
+    if (request.command != Command::Consume) {
         StringCchCopyW(response.sid, _countof(response.sid), session.sid);
-        response.code = Code::Ok;
+        if (granted) {
+            response.grant_source = state.grant_source;
+            response.code = Code::Ok;
+        } else {
+            if (request.command == Command::RequestPhone) state.phone_request.Start(session.id, now);
+            response.code = PhoneStatus(state.phone_request.Status(session.id, now));
+        }
         return;
     }
-    if (!IsTerminated(request.sid) || lstrcmpW(request.sid, session.sid) != 0) return;
-    const auto deadline = state.grant.Take(session.id, Clock::now());
+    const auto grant_source = state.grant_source;
+    // A phone-first tile must never consume a newer desktop-request grant.
+    const bool legacy_phone = request.grant_source == GrantSource::None &&
+        grant_source == GrantSource::Phone;
+    if (!granted || (!legacy_phone && request.grant_source != grant_source)) return;
+    const auto deadline = state.grant.Take(session.id, now);
     if (deadline == Time{}) return;
     Configuration config{};
     WipeOnExit erase(config);
@@ -187,6 +217,7 @@ void ProviderRequest(const Request& request, Response& response, SharedState& st
     StringCchCopyW(response.sid, _countof(response.sid), session.sid);
     StringCchCopyW(response.account, _countof(response.account), session.account);
     StringCchCopyW(response.password, _countof(response.password), config.password);
+    response.grant_source = grant_source;
     response.code = Code::Ok;
 }
 
@@ -197,17 +228,26 @@ void HandleRequest(const Request& request, Response& response, bool settings, vo
 }
 
 struct ExchangeContext {
+    enum class Kind { PhoneFirst, ConnectionTest, DesktopRequest };
+
     SharedState& state;
     HANDLE stop;
     uint64_t revision;
     uint64_t epoch;
-    uint64_t test_id;
-    bool is_test;
+    uint64_t id = 0;
+    uint32_t session = UINT32_MAX;
+    Kind kind = Kind::PhoneFirst;
+    Time deadline{};
 
     bool Current() const noexcept {
-        return !state.suspended && state.revision == revision && state.epoch == epoch &&
-            (!is_test || (state.test_id == test_id &&
-                          state.TestStatus(Clock::now()) == Code::Approving));
+        if (state.suspended || state.revision != revision || state.epoch != epoch) return false;
+        if (kind == Kind::ConnectionTest) {
+            return state.test_id == id && state.TestStatus(Clock::now()) == Code::Approving;
+        }
+        if (kind == Kind::DesktopRequest) {
+            return state.phone_request.Approving(session, id, Clock::now());
+        }
+        return true;
     }
 };
 
@@ -221,9 +261,16 @@ bool CancelExchange(void* opaque) noexcept {
 bool ProvePhone(BleClient& radio, const PublicKey& key, ExchangeContext& attempt) noexcept {
     Nonce nonce{};
     if (!GenerateNonce(nonce)) return false;
-    const auto deadline = Clock::now() + kProofDeadline;
-    const auto proof = radio.Exchange(nonce, kProofDeadline, CancelExchange, &attempt);
-    if (!proof || Clock::now() >= deadline || !VerifySignature(key, nonce, *proof)) return false;
+    const bool desktop = attempt.kind == ExchangeContext::Kind::DesktopRequest;
+    const auto timeout = std::chrono::ceil<std::chrono::milliseconds>(attempt.deadline - Clock::now());
+    const auto initiator = desktop ? BleClient::Initiator::Desktop : BleClient::Initiator::Phone;
+    const auto purpose = desktop ? ProofPurpose::DesktopInitiated : ProofPurpose::PhoneInitiated;
+    const auto recipient = desktop ? std::span<const std::uint8_t>(key).first(16) :
+        std::span<const std::uint8_t>();
+    const auto proof = radio.Exchange(nonce, timeout, CancelExchange, &attempt, initiator, recipient);
+    if (!proof || Clock::now() >= attempt.deadline || !VerifySignature(key, nonce, *proof, purpose)) {
+        return false;
+    }
     return radio.MarkAuthenticated() && radio.AuthenticatedNear(true);
 }
 
@@ -236,9 +283,11 @@ void Monitor(HANDLE stop, SharedState& state) {
 
     do {
         const auto now = Clock::now();
-        ExchangeContext attempt{state, stop, revision, 0, 0, false};
+        ExchangeContext attempt{state, stop, revision, 0};
         bool refresh_radio;
         bool suspended;
+        bool test_waiting;
+        uint64_t test_id;
         {
             std::lock_guard guard(state.mutex);
             refresh_radio = state.revision != revision;
@@ -246,8 +295,8 @@ void Monitor(HANDLE stop, SharedState& state) {
             if (refresh_radio) enrollment = state.enrollment;
             attempt.revision = revision;
             attempt.epoch = state.epoch;
-            attempt.test_id = state.test_id;
-            attempt.is_test = state.TestStatus(now) == Code::WaitingForPhone;
+            test_id = state.test_id;
+            test_waiting = state.TestStatus(now) == Code::WaitingForPhone;
             suspended = state.suspended;
         }
         if (refresh_radio) {
@@ -265,7 +314,7 @@ void Monitor(HANDLE stop, SharedState& state) {
         if (!radio || !radio->IsHealthy()) {
             std::lock_guard guard(state.mutex);
             state.grant.Revoke();
-            if (attempt.is_test && attempt.test_id == state.test_id && now + 3s >= state.test_until)
+            if (test_waiting && test_id == state.test_id && now + 3s >= state.test_until)
                 state.test_status = Code::BluetoothUnavailable;
             continue;
         }
@@ -276,6 +325,7 @@ void Monitor(HANDLE stop, SharedState& state) {
             previous_id = UINT32_MAX;
             std::lock_guard guard(state.mutex);
             state.grant.Revoke();
+            if (state.epoch == attempt.epoch) state.phone_request.Cancel();
             continue;
         }
         if (previous_id != UINT32_MAX && previous_id != session.id) radio->Reset();
@@ -290,24 +340,38 @@ void Monitor(HANDLE stop, SharedState& state) {
                 granted = state.grant.Available(session.id, now);
             } else {
                 state.grant.Revoke();
+                if (state.epoch == attempt.epoch) state.phone_request.Cancel();
             }
         }
 
         if (!locked && enrollment.autolock && radio->Away() && now >= next_lock_attempt &&
-            !attempt.is_test) {
+            !test_waiting) {
             next_lock_attempt = now + 5s;
             StartLockHelper(session);
         }
 
-        // A fresh phone button press is required even after Windows wakes.
-        if (granted || now < next_proof || !radio->Ready() || (!locked && !attempt.is_test)) continue;
-        attempt.is_test = !locked;
+        if (granted || now < next_proof || (!locked && !test_waiting)) continue;
+        const bool phone_ready = radio->Ready();
+        const bool desktop_ready = locked && radio->Requestable();
+        if (!phone_ready && !desktop_ready) continue;
         {
             std::lock_guard guard(state.mutex);
             if (state.epoch != attempt.epoch || state.revision != revision || state.suspended) continue;
-            if (attempt.is_test) {
-                if (state.test_id != attempt.test_id || state.TestStatus(now) != Code::WaitingForPhone)
+            const auto started_at = Clock::now();
+            attempt.session = session.id;
+            attempt.deadline = started_at + kProofDeadline;
+            // An opt-in advertisement alone cannot start an exchange.
+            if (desktop_ready && state.phone_request.Begin(session.id, started_at)) {
+                attempt.kind = ExchangeContext::Kind::DesktopRequest;
+                attempt.id = state.phone_request.Id();
+                attempt.deadline = state.phone_request.Deadline();
+            } else if (!phone_ready) {
+                continue;
+            } else if (!locked) {
+                if (state.test_id != test_id || state.TestStatus(started_at) != Code::WaitingForPhone)
                     continue;
+                attempt.kind = ExchangeContext::Kind::ConnectionTest;
+                attempt.id = test_id;
                 state.test_status = Code::Approving;
             }
         }
@@ -317,16 +381,26 @@ void Monitor(HANDLE stop, SharedState& state) {
         std::lock_guard guard(state.mutex);
         if (!attempt.Current() || confirmed.id != session.id ||
             lstrcmpW(confirmed.sid, enrollment.sid) != 0 || confirmed.status != session.status) continue;
-        if (attempt.is_test) {
+        if (attempt.kind == ExchangeContext::Kind::ConnectionTest) {
             state.test_status = verified ? Code::Connected : Code::PhoneNotVerified;
-        } else if (verified && radio->AuthenticatedNear(true)) {
-            state.grant.Offer(session.id, Clock::now());
+            continue;
+        }
+        const auto proof_finished = Clock::now();
+        const bool desktop = attempt.kind == ExchangeContext::Kind::DesktopRequest;
+        const bool phone_near = verified && radio->AuthenticatedNear(true) &&
+            proof_finished < attempt.deadline;
+        if (desktop) state.phone_request.Finish(session.id, attempt.id, proof_finished, phone_near);
+        if (phone_near) {
+            if (!desktop) state.phone_request.Cancel();
+            state.grant.Offer(session.id, proof_finished);
+            state.grant_source = desktop ? GrantSource::Desktop : GrantSource::Phone;
         }
     } while (WaitForSingleObject(stop, 125) == WAIT_TIMEOUT);
 
     if (radio) radio->Stop();
     std::lock_guard guard(state.mutex);
     state.grant.Revoke();
+    state.phone_request.Cancel();
 }
 
 struct ServiceContext {
@@ -355,13 +429,15 @@ DWORD WINAPI HandleControl(DWORD control, DWORD event, void* event_data, void* p
         SetEvent(context.stop.get());
     } else if (control == SERVICE_CONTROL_SESSIONCHANGE) {
         const auto* session = static_cast<const WTSSESSION_NOTIFICATION*>(event_data);
-        if (!session || session->dwSessionId != WTSGetActiveConsoleSessionId()) return NO_ERROR;
+        if (!session || (session->dwSessionId != WTSGetActiveConsoleSessionId() &&
+                         event != WTS_CONSOLE_DISCONNECT)) return NO_ERROR;
         if (event == WTS_SESSION_LOCK || event == WTS_SESSION_UNLOCK ||
             event == WTS_SESSION_LOGON || event == WTS_SESSION_LOGOFF ||
             event == WTS_CONSOLE_CONNECT || event == WTS_CONSOLE_DISCONNECT) {
             std::lock_guard guard(context.state.mutex);
             ++context.state.epoch;
             context.state.grant.Revoke();
+            context.state.phone_request.Cancel();
             context.state.CancelTest();
         }
     } else if (control == SERVICE_CONTROL_POWEREVENT) {
@@ -372,6 +448,7 @@ DWORD WINAPI HandleControl(DWORD control, DWORD event, void* event_data, void* p
             ++context.state.epoch;
             ++context.state.revision;
             context.state.grant.Revoke();
+            context.state.phone_request.Cancel();
             context.state.CancelTest();
         }
     } else if (control != SERVICE_CONTROL_INTERROGATE) {

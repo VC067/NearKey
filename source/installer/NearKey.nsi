@@ -11,6 +11,7 @@ Unicode true
 !endif
 
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NearKey"
+!define APP_VERSION "0.1.3"
 !define CLSID "{BEAA18D8-24E4-46B1-AE3B-F3327F29C825}"
 !define PROVIDER_KEY "Software\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\${CLSID}"
 !define CLASS_KEY "Software\Classes\CLSID\${CLSID}"
@@ -20,10 +21,10 @@ InstallDir "$PROGRAMFILES64\NearKey"
 SetCompressor /SOLID lzma
 CRCCheck force
 ShowInstDetails show
-VIProductVersion "0.1.2.0"
+VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "NearKey"
-VIAddVersionKey "FileVersion" "0.1.2"
-VIAddVersionKey "ProductVersion" "0.1.2"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "LegalCopyright" "NearKey contributors"
 
 !ifdef NEARKEY_LAUNCHER
@@ -108,7 +109,7 @@ Section "NearKey"
   WriteRegStr HKLM "${PROVIDER_KEY}" "" "NearKey"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "${APP_KEY}" "DisplayName" "NearKey Prototype"
-  WriteRegStr HKLM "${APP_KEY}" "DisplayVersion" "0.1.2"
+  WriteRegStr HKLM "${APP_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKLM "${APP_KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
   WriteRegDWORD HKLM "${APP_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${APP_KEY}" "NoRepair" 1

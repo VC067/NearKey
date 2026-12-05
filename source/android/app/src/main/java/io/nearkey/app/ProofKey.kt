@@ -17,6 +17,7 @@ private const val KEY_STORE = "AndroidKeyStore"
 private const val COORDINATE_BYTES = 32
 private const val HEX_DIGITS = "0123456789abcdef"
 private val UNLOCK_CONTEXT = "NearKey unlock v1\u0000".toByteArray(Charsets.US_ASCII)
+private val FINGERPRINT_CONTEXT = "NearKey fingerprint v1\u0000".toByteArray(Charsets.US_ASCII)
 
 internal fun phoneCanSign(context: Context): Boolean {
     val keyguard = context.getSystemService(KeyguardManager::class.java) ?: return false
@@ -58,15 +59,28 @@ internal object ProofKey {
     }
 
     @Synchronized
+    fun desktopRecipientPrefix(): ByteArray? {
+        val publicKey = keyStore().getCertificate(KEY_ALIAS)?.publicKey as? ECPublicKey ?: return null
+        val coordinate = ByteArray(COORDINATE_BYTES)
+        copyUnsigned(publicKey.w.affineX.toByteArray(), coordinate, 0)
+        return coordinate.copyOf(COORDINATE_BYTES / 2)
+    }
+
+    @Synchronized
     fun prepareSignature(context: Context): Signature? {
         if (!phoneCanSign(context)) return null
         val key = keyStore().getKey(KEY_ALIAS, null) as? PrivateKey ?: return null
         return Signature.getInstance("SHA256withECDSA").apply { initSign(key) }
     }
 
-    fun finishSignature(context: Context, authorized: Signature, nonce: ByteArray): ByteArray? {
+    fun finishSignature(
+        context: Context,
+        authorized: Signature,
+        nonce: ByteArray,
+        fromDesktop: Boolean
+    ): ByteArray? {
         if (nonce.size != COORDINATE_BYTES || !phoneCanSign(context)) return null
-        authorized.update(UNLOCK_CONTEXT)
+        authorized.update(if (fromDesktop) FINGERPRINT_CONTEXT else UNLOCK_CONTEXT)
         authorized.update(nonce)
         val der = authorized.sign()
         if (!phoneCanSign(context)) return null

@@ -36,28 +36,53 @@ private val SERVICE_ID: UUID = UUID.fromString("96e66a00-3e54-46cb-b5f4-a7c41d78
 private val CHALLENGE_ID: UUID = UUID.fromString("96e66a01-3e54-46cb-b5f4-a7c41d78ae21")
 private val SIGNATURE_ID: UUID = UUID.fromString("96e66a02-3e54-46cb-b5f4-a7c41d78ae21")
 private val ARMED_ADVERTISEMENT_ID: UUID = UUID.fromString("96e66a04-3e54-46cb-b5f4-a7c41d78ae21")
+private val REQUEST_ADVERTISEMENT_ID: UUID = UUID.fromString("96e66a05-3e54-46cb-b5f4-a7c41d78ae21")
 private const val HALF_SIZE = 16
 private const val FRAME_SIZE = 1 + HALF_SIZE
 private const val FIRST_FRAME_TTL_MS = 1_500L
 private const val SIGNATURE_TTL_MS = 1_500L
 private const val POST_PROOF_ADVERTISING_MS = 14_000L
 private const val POST_PROOF_CHECK_MS = 300L
+private const val DESKTOP_REQUEST_COOLDOWN_MS = 15_000L
 private const val DEFAULT_ATT_MTU = 23
 private const val MAX_ATT_MTU = 517
 private const val ATT_INSUFFICIENT_AUTHORIZATION = 0x08
 private const val ATT_APPROVAL_PENDING = 0x80
 private const val NOTIFICATION_ID = 1
 private const val NOTIFICATION_CHANNEL = "nearby"
+private const val APPROVAL_NOTIFICATION_ID = 2
+internal const val DESKTOP_APPROVAL_CHANNEL = "desktop_unlock_requests"
 private const val STOP_ACTION = "io.nearkey.app.STOP"
+internal const val REVIEW_ACTION = "io.nearkey.app.REVIEW_DESKTOP_UNLOCK"
+private const val DISMISS_ACTION = "io.nearkey.app.DISMISS_DESKTOP_UNLOCK"
+internal const val APPROVAL_TOKEN = "io.nearkey.app.APPROVAL_TOKEN"
 internal const val STATUS_ACTION = "io.nearkey.app.STATUS"
 internal const val PREFERENCES_NAME = "nearkey"
 internal const val PAIRED_ADDRESS = "paired_address"
+internal const val ALLOW_DESKTOP_REQUESTS = "allow_desktop_requests"
 
 internal fun Context.hasBluetoothPermissions() =
     checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
         checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED
 
 internal fun Context.pairingPreferences() = getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+
+internal fun Context.desktopRequestsEnabled() = pairingPreferences().getBoolean(ALLOW_DESKTOP_REQUESTS, false)
+
+internal fun Context.createDesktopNotificationChannel() {
+    getSystemService(NotificationManager::class.java)?.createNotificationChannel(
+        NotificationChannel(DESKTOP_APPROVAL_CHANNEL, "Windows unlock requests", NotificationManager.IMPORTANCE_HIGH)
+            .apply { lockscreenVisibility = Notification.VISIBILITY_PRIVATE }
+    )
+}
+
+internal fun Context.desktopNotificationsAvailable(): Boolean {
+    val manager = getSystemService(NotificationManager::class.java) ?: return false
+    return checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED &&
+        manager.areNotificationsEnabled() &&
+        (manager.getNotificationChannel(DESKTOP_APPROVAL_CHANNEL)?.importance ?: NotificationManager.IMPORTANCE_NONE) >
+        NotificationManager.IMPORTANCE_NONE
+}
 
 internal object ServiceStatus {
     var message = "NearKey is stopped."
@@ -79,17 +104,23 @@ class NearbyService : Service() {
     private var advertiser: BluetoothLeAdvertiser? = null
     private var peerAddress: String? = null
     private var connected: BluetoothDevice? = null
+    private var recipientPrefix: ByteArray? = null
     private var mtu = DEFAULT_ATT_MTU
     private var exchangeAttempt: UnlockApproval.Attempt? = null
     private var firstHalf: ByteArray? = null
+    private var firstFrame = -1
     private var firstReceivedAt = 0L
     private var nextOffset = 0
     private var running = false
     private var gattReady = false
     private var advertised = false
     private var advertiseArmedUntil = 0L
-    private var advertisementArmed: Boolean? = null
+    private var postProofFromDesktop = false
+    private var advertisementUuid: UUID? = null
     private var advertisement: AdvertiseCallback? = null
+    private var approvalOpen: PendingIntent? = null
+    private var approvalDismiss: PendingIntent? = null
+    private var nextDesktopRequestAt = 0L
     private var bluetoothReceiverRegistered = false
     private var approvalReceiverRegistered = false
     private val checkPostProof = object : Runnable {
@@ -104,8 +135,11 @@ class NearbyService : Service() {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     advertiseArmedUntil = 0L
-                    UnlockApproval.cancel(this@NearbyService)
-                    clearExchange()
+                    // A request that has not been opened can still be reviewed from the lock screen.
+                    if (UnlockApproval.pending()?.let { it.fromDesktop && !it.reviewed } != true) {
+                        UnlockApproval.cancel(this@NearbyService)
+                        clearExchange()
+                    }
                     syncAdvertisement()
                 }
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
@@ -118,9 +152,15 @@ class NearbyService : Service() {
 
     private val approvalChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val attempt = UnlockApproval.current()
-            if (exchangeAttempt !== attempt) clearExchange()
-            if (!UnlockApproval.foreground || attempt != null) advertiseArmedUntil = 0L
+            val pending = UnlockApproval.pending()
+            if (exchangeAttempt !== pending && exchangeAttempt != null) clearExchange()
+            if (pending?.fromDesktop == true && !canTakeDesktopRequests()) {
+                finishExchange("Windows requests are disabled.")
+            }
+            if (UnlockApproval.pending()?.let { it.fromDesktop && !it.reviewed } != true) {
+                clearApprovalNotification()
+            }
+            if (!UnlockApproval.foreground || pending != null) advertiseArmedUntil = 0L
             syncAdvertisement()
         }
     }
@@ -152,9 +192,7 @@ class NearbyService : Service() {
                         }
                     } else if (connected == device) {
                         if (exchangeAttempt?.nonce != null) {
-                            exchangeAttempt?.let {
-                                UnlockApproval.finish(this@NearbyService, it, "Bluetooth disconnected. Try again.")
-                            }
+                            finishExchange("Bluetooth disconnected. Try again.")
                         }
                         connected = null
                         mtu = DEFAULT_ATT_MTU
@@ -186,14 +224,13 @@ class NearbyService : Service() {
             val frame = value.copyOf()
             main.post {
                 if (!running || !responseNeeded) return@post
-                val attempt = UnlockApproval.current()
                 val result = when {
-                    attempt == null || !canRespond(device) -> ATT_INSUFFICIENT_AUTHORIZATION
+                    !isSelectedPeer(device) -> ATT_INSUFFICIENT_AUTHORIZATION
                     characteristic.uuid != CHALLENGE_ID || preparedWrite ->
                         BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
                     offset != 0 -> BluetoothGatt.GATT_INVALID_OFFSET
                     frame.size != FRAME_SIZE -> BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
-                    else -> acceptChallenge(attempt, frame)
+                    else -> acceptChallenge(device, frame)
                 }
                 if (result != BluetoothGatt.GATT_SUCCESS && connected == device &&
                     exchangeAttempt?.nonce == null) clearExchange()
@@ -212,8 +249,14 @@ class NearbyService : Service() {
         ) {
             main.post {
                 if (!running) return@post
-                val attempt = UnlockApproval.current()
-                if (attempt == null || attempt !== exchangeAttempt || !canRespond(device)) {
+                val attempt = UnlockApproval.pending()
+                if (attempt == null || attempt !== exchangeAttempt || !isSelectedPeer(device)) {
+                    respond(device, requestId, ATT_INSUFFICIENT_AUTHORIZATION, offset, null)
+                    return@post
+                }
+                if (attempt.fromDesktop && !canTakeDesktopRequests() ||
+                    attempt.reviewed && (UnlockApproval.current() !== attempt || !phoneCanSign(this@NearbyService))) {
+                    finishExchange("Review this request again from your paired computer.")
                     respond(device, requestId, ATT_INSUFFICIENT_AUTHORIZATION, offset, null)
                     return@post
                 }
@@ -249,6 +292,7 @@ class NearbyService : Service() {
                     nextOffset = end
                     // An exact multiple of MTU-1 requires a final empty blob to mark the end.
                     if (data.size < mtu - 1) {
+                        postProofFromDesktop = attempt.fromDesktop
                         advertiseArmedUntil = SystemClock.elapsedRealtime() + POST_PROOF_ADVERTISING_MS
                         main.removeCallbacks(checkPostProof)
                         main.postDelayed(checkPostProof, POST_PROOF_CHECK_MS)
@@ -268,6 +312,15 @@ class NearbyService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == DISMISS_ACTION) {
+            val owner = UnlockApproval.pending()
+            if (owner?.desktopToken != null && owner.desktopToken == intent.getStringExtra(APPROVAL_TOKEN) &&
+                !owner.reviewed) {
+                finishExchange("Windows request dismissed.")
+            }
+            if (!running) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (intent?.action == STOP_ACTION) {
             fail("NearKey is stopped.")
             return START_NOT_STICKY
@@ -275,7 +328,9 @@ class NearbyService : Service() {
         if (running) return START_NOT_STICKY
 
         try {
+            createDesktopNotificationChannel()
             startForeground(NOTIFICATION_ID, notification())
+            recipientPrefix = runCatching { ProofKey.desktopRecipientPrefix() }.getOrNull()
             if (!hasBluetoothPermissions()) {
                 fail("Grant Nearby devices permission and start NearKey again.")
                 return START_NOT_STICKY
@@ -338,6 +393,7 @@ class NearbyService : Service() {
         if (running) ServiceStatus.update(this, "NearKey is stopped.", false)
         running = false
         UnlockApproval.cancel(this)
+        clearApprovalNotification()
         clearExchange()
         main.removeCallbacksAndMessages(null)
         if (bluetoothReceiverRegistered) unregisterReceiver(bluetoothEvents)
@@ -347,29 +403,71 @@ class NearbyService : Service() {
         super.onDestroy()
     }
 
-    private fun canRespond(device: BluetoothDevice): Boolean {
+    private fun isSelectedPeer(device: BluetoothDevice): Boolean {
         if (device != connected || pairingPreferences().getString(PAIRED_ADDRESS, null) != peerAddress ||
-            !hasBluetoothPermissions() || !phoneCanSign(this)) return false
+            !hasBluetoothPermissions()) return false
         return runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
     }
 
-    private fun acceptChallenge(attempt: UnlockApproval.Attempt, frame: ByteArray): Int {
-        if (attempt.nonce != null) return ATT_INSUFFICIENT_AUTHORIZATION
+    private fun canTakeDesktopRequests() =
+        recipientPrefix != null && desktopRequestsEnabled() && desktopNotificationsAvailable()
+
+    private fun acceptChallenge(device: BluetoothDevice, frame: ByteArray): Int {
         val index = frame[0].toInt()
-        if (index == 0) {
+        if (index !in 0..4) return BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
+        val desktop = index >= 2
+        val now = SystemClock.elapsedRealtime()
+        val attempt = if (desktop) null else UnlockApproval.current()
+        if (desktop) {
+            if (!canTakeDesktopRequests() || UnlockApproval.pending() != null ||
+                now < nextDesktopRequestAt || now < advertiseArmedUntil) return ATT_INSUFFICIENT_AUTHORIZATION
+        } else if (attempt == null || attempt.fromDesktop || attempt.nonce != null || !phoneCanSign(this)) {
+            return ATT_INSUFFICIENT_AUTHORIZATION
+        }
+
+        if (index == 4) {
             clearExchange()
+            if (!frame.copyOfRange(1, FRAME_SIZE).contentEquals(recipientPrefix)) {
+                return ATT_INSUFFICIENT_AUTHORIZATION
+            }
+            firstFrame = index
+            firstReceivedAt = now
+            return BluetoothGatt.GATT_SUCCESS
+        }
+
+        if (index == 0 || index == 2) {
+            if (index == 0) {
+                clearExchange()
+            } else if (firstFrame != 4 || now - firstReceivedAt > FIRST_FRAME_TTL_MS) {
+                return ATT_INSUFFICIENT_AUTHORIZATION
+            }
             exchangeAttempt = attempt
+            firstFrame = index
             firstHalf = frame.copyOfRange(1, FRAME_SIZE)
-            firstReceivedAt = SystemClock.elapsedRealtime()
+            firstReceivedAt = now
             return BluetoothGatt.GATT_SUCCESS
         }
         val first = firstHalf
-        if (index != 1 || exchangeAttempt !== attempt || first == null ||
-            SystemClock.elapsedRealtime() - firstReceivedAt > FIRST_FRAME_TTL_MS) {
+        if (firstFrame != index - 1 || exchangeAttempt !== attempt || first == null ||
+            now - firstReceivedAt > FIRST_FRAME_TTL_MS) {
             return BluetoothGatt.GATT_FAILURE
         }
         firstHalf = null
         val nonce = first + frame.copyOfRange(1, FRAME_SIZE)
+        if (desktop) {
+            val computer = runCatching { device.alias ?: device.name }.getOrNull()
+                ?.filterNot { it.isISOControl() }?.trim()?.take(60)?.takeIf { it.isNotEmpty() }
+                ?: "your paired Windows computer"
+            val owner = UnlockApproval.receiveDesktop(this, nonce, computer) ?: return ATT_INSUFFICIENT_AUTHORIZATION
+            exchangeAttempt = owner
+            if (!showApprovalNotification(owner)) {
+                finishExchange("Allow NearKey notifications to receive requests from Windows.")
+                return ATT_INSUFFICIENT_AUTHORIZATION
+            }
+            nextDesktopRequestAt = now + DESKTOP_REQUEST_COOLDOWN_MS
+            return BluetoothGatt.GATT_SUCCESS
+        }
+        checkNotNull(attempt)
         return if (UnlockApproval.receive(this, attempt, nonce)) {
             BluetoothGatt.GATT_SUCCESS
         } else {
@@ -379,6 +477,7 @@ class NearbyService : Service() {
 
     private fun clearExchange() {
         exchangeAttempt = null
+        firstFrame = -1
         firstHalf = null
         nextOffset = 0
     }
@@ -386,19 +485,26 @@ class NearbyService : Service() {
     private fun finishExchange(message: String) {
         exchangeAttempt?.let { UnlockApproval.finish(this, it, message) }
         clearExchange()
+        clearApprovalNotification()
     }
 
     private fun syncAdvertisement() {
         if (!running || !gattReady) return
         val canAdvertiseApproval = UnlockApproval.foreground && phoneCanSign(this)
-        if (!canAdvertiseApproval) advertiseArmedUntil = 0L
-        val armed = canAdvertiseApproval && (UnlockApproval.current() != null ||
+        if (!canAdvertiseApproval || postProofFromDesktop && !canTakeDesktopRequests()) advertiseArmedUntil = 0L
+        val current = UnlockApproval.current()
+        val armed = canAdvertiseApproval && (current?.let { !it.fromDesktop || it.proof != null } == true ||
             advertiseArmedUntil > SystemClock.elapsedRealtime())
-        if (advertisementArmed == armed) return
-        startAdvertisement(armed, retryAllowed = true)
+        val uuid = when {
+            armed -> ARMED_ADVERTISEMENT_ID
+            canTakeDesktopRequests() -> REQUEST_ADVERTISEMENT_ID
+            else -> SERVICE_ID
+        }
+        if (advertisementUuid == uuid) return
+        startAdvertisement(uuid, retryAllowed = true)
     }
 
-    private fun startAdvertisement(armed: Boolean, retryAllowed: Boolean) {
+    private fun startAdvertisement(uuid: UUID, retryAllowed: Boolean) {
         val radio = advertiser ?: return
         val callback = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
@@ -411,7 +517,7 @@ class NearbyService : Service() {
                 if (!running || advertisement !== this) return
                 if (retryAllowed && errorCode == ADVERTISE_FAILED_TOO_MANY_ADVERTISERS) {
                     main.postDelayed({
-                        if (running && advertisement === this) startAdvertisement(armed, retryAllowed = false)
+                        if (running && advertisement === this) startAdvertisement(uuid, retryAllowed = false)
                     }, 250L)
                 } else {
                     fail("Bluetooth advertising failed (code $errorCode).")
@@ -420,17 +526,17 @@ class NearbyService : Service() {
         }
         val settings = AdvertiseSettings.Builder()
             .setConnectable(true)
-            .setAdvertiseMode(if (armed) AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY else
+            .setAdvertiseMode(if (uuid == ARMED_ADVERTISEMENT_ID) AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY else
                 AdvertiseSettings.ADVERTISE_MODE_BALANCED)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_LOW)
             .build()
         val data = AdvertiseData.Builder()
-            .addServiceUuid(ParcelUuid(if (armed) ARMED_ADVERTISEMENT_ID else SERVICE_ID))
+            .addServiceUuid(ParcelUuid(uuid))
             .build()
         try {
             advertisement?.let(radio::stopAdvertising)
             advertisement = callback
-            advertisementArmed = armed
+            advertisementUuid = uuid
             radio.startAdvertising(settings, data, callback)
         } catch (_: SecurityException) {
             fail("Grant Nearby devices permission and try again.")
@@ -452,10 +558,54 @@ class NearbyService : Service() {
 
     private fun fail(message: String) {
         UnlockApproval.cancel(this, message)
+        clearApprovalNotification()
         ServiceStatus.update(this, message, false)
         running = false
         clearExchange()
         stopSelf()
+    }
+
+    private fun showApprovalNotification(owner: UnlockApproval.Attempt): Boolean {
+        val token = owner.desktopToken ?: return false
+        val manager = getSystemService(NotificationManager::class.java) ?: return false
+        if (!canTakeDesktopRequests()) return false
+        clearApprovalNotification()
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT
+        approvalOpen = PendingIntent.getActivity(this, APPROVAL_NOTIFICATION_ID,
+            Intent(this, MainActivity::class.java).setAction(REVIEW_ACTION)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(APPROVAL_TOKEN, token), flags)
+        approvalDismiss = PendingIntent.getService(this, APPROVAL_NOTIFICATION_ID,
+            Intent(this, NearbyService::class.java).setAction(DISMISS_ACTION)
+                .putExtra(APPROVAL_TOKEN, token), flags)
+        // The public version contains no PC name or approval token.
+        val redacted = Notification.Builder(this, DESKTOP_APPROVAL_CHANNEL)
+            .setSmallIcon(R.drawable.ic_nearkey)
+            .setContentTitle("NearKey request")
+            .setContentText("Unlock your phone to review.")
+            .build()
+        val request = Notification.Builder(this, DESKTOP_APPROVAL_CHANNEL)
+            .setSmallIcon(R.drawable.ic_nearkey)
+            .setContentTitle("Windows unlock request")
+            .setContentText("Review the request from ${owner.computerName}.")
+            .setContentIntent(approvalOpen)
+            .setDeleteIntent(approvalDismiss)
+            .setAutoCancel(true)
+            .setLocalOnly(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(redacted)
+            .setTimeoutAfter((owner.expiresAt - SystemClock.elapsedRealtime()).coerceAtLeast(1))
+            .build()
+        return runCatching { manager.notify(APPROVAL_NOTIFICATION_ID, request) }.isSuccess
+    }
+
+    private fun clearApprovalNotification() {
+        if (approvalOpen == null && approvalDismiss == null) return
+        getSystemService(NotificationManager::class.java)?.cancel(APPROVAL_NOTIFICATION_ID)
+        approvalOpen?.cancel()
+        approvalDismiss?.cancel()
+        approvalOpen = null
+        approvalDismiss = null
     }
 
     private fun notification(): Notification {

@@ -82,7 +82,12 @@ Function UpdateLauncherStatus
     EnableWindow $SettingsButton 0
     EnableWindow $RemoveButton 0
   ${Else}
-    ${NSD_SetText} $LauncherStatus "NearKey is installed. Open settings to pair your phone."
+    ReadRegStr $0 HKLM "${APP_KEY}" "DisplayVersion"
+    ${If} $0 == "${APP_VERSION}"
+      ${NSD_SetText} $LauncherStatus "NearKey is installed. Open settings to pair your phone."
+    ${Else}
+      ${NSD_SetText} $LauncherStatus "NearKey $0 is installed. Remove it, then enable this version."
+    ${EndIf}
     EnableWindow $EnableButton 0
     EnableWindow $SettingsButton 0
     EnableWindow $RemoveButton 0
